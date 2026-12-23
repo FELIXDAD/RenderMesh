@@ -88,6 +88,14 @@ python .\native\test-nas-library.py .\native\build\Release\RenderMesh-dev.exe "C
 
 `native/test-cli-manual.py` 按顺序执行 [CLI 指南](CLI.md) 里的每段示例，并核对手册与 `help` 是否一致。它需要两个数字版本号的构建来真正安装一次局域网更新，用 `native/build-mac.sh --dev-tools --test-version 0.3.901 --output-dir native/build/test-901` 生成。这些测试使用开发版，因为只有开发版支持环境变量 `RENDERMESH_TEST_IDLE`：设置后把电脑当作空闲，有人在用电脑时也能测试。`docs/CLI.md` 作为资源编进 EXE，`-help` 直接显示它，所以改手册后要重新编译。修改命令行时要同时更新手册和 `Cli.cpp` 的帮助文本。
 
+`native/take-manual-screenshots.py` 用真实窗口和一次真实渲染生成使用手册的截图。它启动两个隔离的节点，使用自己的共享库、端口和示例匹配 ID，结束后删除自己建立的文件夹；每张图旁边的 `.json` 记录各控件的位置，方便标注。默认发送鼠标消息；加 `--automation` 时用 `BM_CLICK` 点按钮，用来检查无障碍工具和自动化程序的操作：
+
+```powershell
+python .\native\take-manual-screenshots.py .\native\build\Release\RenderMesh-dev.exe "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" \\nas\media\_RenderMesh_test D:\RenderMeshTest D:\RenderMeshTest\shots
+```
+
+成功输出 `MANUAL_SCREENSHOTS_OK`。
+
 ### 在 macOS 上编译
 
 macOS 只能交叉编译，自检、界面和渲染仍要在 Windows 上运行。把 [llvm-mingw 20260616](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260616) 的 `ucrt-macos-universal` 包解压到 `tools/`，再运行：
