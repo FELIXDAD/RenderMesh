@@ -216,12 +216,13 @@ const CommandHelp kCommandHelp[] = {
                         [--retry <list>] [--json]
   Show or change the computers that render a job.
   Without options, the output gives each computer, its state and the cause when
-  it cannot render the job.
+  it cannot render the job or does not get frames now.
   A list contains computer names or node IDs with commas between them. In
   PowerShell, put a list with commas in quotes.
   --add <list>        Let these computers render the job.
   --remove <list>     Do not give new frames to these computers.
-  --retry <list>      Examine or copy the project again after a failure.
+  --retry <list>      Examine or copy the project again after a failure, or
+                      try a computer again that could not render the job.
 )"},
     {"save", R"(RenderMesh.exe save <job-id> <folder> [--json]
   Copy the images of a complete job to a folder. RenderMesh makes a folder for
@@ -264,7 +265,7 @@ RenderMesh.exe update install [--json]
   "install" downloads the program, verifies it, and starts RenderMesh again.
   If the new version does not start, the old version comes back.
   Stop the frames that render on this computer before you install.
-  A version with a suffix, for example "0.3.0-nas.2", does not take updates.
+  A version with a suffix, for example "0.3.0-nas.3", does not take updates.
 )"},
     {"contributions", R"(RenderMesh.exe contributions [--json]
 RenderMesh.exe contributions clear <package-id>|all [--json]
@@ -558,7 +559,9 @@ std::string JobLine(const json& job) {
         std::to_string(job.value("frames_total", 0)) + " frames" +
         (job.value("frames_failed", 0) ? "  failed " +
             std::to_string(job.value("frames_failed", 0)) : std::string{}) +
-        "  " + job.value("name", "") + "\n";
+        "  " + job.value("name", "") + "\n" +
+        (job.value("waiting", "").empty() ? std::string{}
+            : "    waiting: " + job.value("waiting", "") + "\n");
 }
 
 std::string JobText(const json& job, bool frames) {
@@ -576,7 +579,9 @@ std::string JobText(const json& job, bool frames) {
             std::to_string(job.value("frames_failed", 0)) + " failed\n" +
         (job.value("output_directory", "").empty() ? std::string{}
             : "Output:     " + job.value("output_directory", "") + "\n") +
-        "Created:    " + FormatTime(job.value("created_at", int64_t{0})) + "\n";
+        "Created:    " + FormatTime(job.value("created_at", int64_t{0})) + "\n" +
+        (job.value("waiting", "").empty() ? std::string{}
+            : "Waiting:    " + job.value("waiting", "") + "\n");
     for (const auto& transfer : job.value("transfers", json::array()))
         text += "Copy to:    " + transfer.value("node_name", "") + "  " +
             transfer.value("state", "") + "  " +
@@ -827,7 +832,9 @@ int WaitForJob(const Arguments& arguments, Reporter& reporter, LocalNode& node,
         }
         const std::string progress = stage + " " +
             std::to_string(job.value("frames_completed", 0)) + "/" +
-            std::to_string(job.value("frames_total", 0));
+            std::to_string(job.value("frames_total", 0)) +
+            (job.value("waiting", "").empty() ? ""
+                 : "  waiting: " + job.value("waiting", ""));
         if (!arguments.json && progress != shown) output.Out(progress + "\n");
         shown = progress;
         if (timeout && std::chrono::steady_clock::now() >= deadline)
@@ -1023,7 +1030,10 @@ int Workers(const Arguments& arguments, Reporter& reporter, LocalNode& node,
     for (const auto& row : (*reply)["workers"])
         text += std::string(row.value("selected", false) ? "* " : "  ") + row.value("name", "") +
             "  " + row.value("node_id", "") + "  " + row.value("state", "") +
-            (row.value("detail", "").empty() ? "" : "  " + row.value("detail", "")) + "\n";
+            (row.value("detail", "").empty() ? "" : "  " + row.value("detail", "")) +
+            (row.value("dispatch_detail", "").empty() ? ""
+                 : "  " + row.value("dispatch", "") + ": " + row.value("dispatch_detail", "")) +
+            "\n";
     if (text.empty()) text = "No other computers found. This computer renders the job.\n";
     else text += "* renders this job\n";
     return reporter.Success(*reply, text);

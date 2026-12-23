@@ -2063,9 +2063,36 @@ struct NodeApp::Impl {
     std::mutex persistMutex;
     std::unordered_map<std::string, uint64_t> persistedFingerprints;
     std::map<std::string, Peer> peers;
-    std::set<std::pair<std::string, std::string>> rejectedJobPeers;
-    std::map<std::pair<std::string, std::string>, std::chrono::steady_clock::time_point>
-        jobPeerBackoff;
+    // Job and node. A rejection ends by itself, because somebody can repair the
+    // computer; a stop and resume, a retry or a new selection ends it at once.
+    struct PeerPause {
+        std::chrono::steady_clock::time_point until;
+        std::string reason;
+    };
+    using PeerPauses = std::map<std::pair<std::string, std::string>, PeerPause>;
+    static constexpr std::chrono::minutes kRejectionTime{10};
+    PeerPauses rejectedJobPeers;
+    PeerPauses jobPeerBackoff;
+
+    // Requires stateMutex.
+    static const PeerPause* ActivePause(const PeerPauses& pauses, const std::string& jobId,
+                                        const std::string& nodeId) {
+        const auto found = pauses.find({jobId, nodeId});
+        return found != pauses.end() &&
+                std::chrono::steady_clock::now() < found->second.until
+            ? &found->second : nullptr;
+    }
+    void ForgetPeerPauses(const std::string& jobId) {
+        std::scoped_lock lock(stateMutex);
+        for (PeerPauses* pauses : {&rejectedJobPeers, &jobPeerBackoff})
+            std::erase_if(*pauses,
+                [&](const auto& entry) { return entry.first.first == jobId; });
+    }
+    void RejectPeer(const std::string& jobId, const std::string& nodeId,
+                    const std::string& reason) {
+        rejectedJobPeers[{jobId, nodeId}] = {
+            std::chrono::steady_clock::now() + kRejectionTime, reason};
+    }
     std::vector<RenderJob> jobs;
     std::atomic<uint64_t> jobRevision{1};
     mutable std::mutex jobStatsMutex;
@@ -2419,7 +2446,7 @@ struct NodeApp::Impl {
                 frame->startedAt = {};
                 frame->endedAt = {};
                 if (pause.count() == 0) return;
-                if (remote) jobPeerBackoff[{job->id, node}] = now + pause;
+                if (remote) jobPeerBackoff[{job->id, node}] = {now + pause, result.error};
                 else localLibraryRetryAt[job->id] = now + pause;
             };
             auto finish = [&](TaskState state) {
@@ -2450,8 +2477,13 @@ struct NodeApp::Impl {
                     requeue(std::chrono::seconds(15));
                     break;
                 case LibraryOutcome::NoAccess:
+                    // 0.3.0-nas.1 and nas.2 sent the text of their own script.
+                    if (result.error.find("{options[\"version\"]}") != std::string::npos)
+                        result.error = WideToUtf8(
+                            L"Blender 版本和工程不同，而且该电脑的 RenderMesh 较旧，只接受相同版本；"
+                            L"请把它更新到 0.3.0-nas.3 或更高版本");
                     if (remote) {
-                        rejectedJobPeers.emplace(job->id, node);
+                        RejectPeer(job->id, node, result.error);
                         requeue(std::chrono::seconds(0));
                     } else {
                         finish(TaskState::Failed);
@@ -3725,15 +3757,26 @@ struct NodeApp::Impl {
                 {"log", json::parse(json(ReadFileText(frame->log)).dump(
                     -1, ' ', false, json::error_handler_t::replace)).get<std::string>()}});
         });
+        // The reason belongs to the job, but only the scheduler knows it.
+        auto jobJson = [this](const RenderJob& job, bool withFrames) {
+            json value = JobJson(job, withFrames);
+            value["waiting"] = job.stage == JobStage::Testing || job.stage == JobStage::Rendering
+                ? WideToUtf8(owner->Waiting(job.id).reason) : std::string{};
+            return value;
+        };
         auto workersJson = [this](const RenderJob& job) {
             json rows = json::array();
             std::set<std::string> known;
+            std::map<std::string, DispatchNote> notes;
+            for (auto& note : owner->DispatchNotes(job.id)) notes[note.nodeId] = std::move(note);
             for (const auto& transfer : job.projectTransfers) {
                 known.insert(transfer.nodeId);
                 rows.push_back({{"node_id", transfer.nodeId}, {"name", transfer.nodeName},
                                 {"selected", transfer.state != ProjectTransferState::Excluded},
                                 {"state", TransferStateName(transfer.state)},
-                                {"detail", transfer.error}});
+                                {"detail", transfer.error},
+                                {"dispatch", notes[transfer.nodeId].state},
+                                {"dispatch_detail", notes[transfer.nodeId].detail}});
             }
             for (const auto& peer : owner->Peers()) {
                 if (known.contains(peer.nodeId)) continue;
@@ -3875,7 +3918,7 @@ struct NodeApp::Impl {
                 return left.createdAt > right.createdAt;
             });
             json rows = json::array();
-            for (const auto& job : values) rows.push_back(JobJson(job, false));
+            for (const auto& job : values) rows.push_back(jobJson(job, false));
             reply(response, {{"ok", true}, {"jobs", std::move(rows)}});
         });
         server.Get("/v5/local/job", [=, this](const http::Request& request,
@@ -3885,7 +3928,7 @@ struct NodeApp::Impl {
             if (!job) return failure(response, L"未找到任务", 404);
             const bool frames = !request.has_param("frames") ||
                 request.get_param_value("frames") != "0";
-            reply(response, {{"ok", true}, {"job", JobJson(*job, frames)}});
+            reply(response, {{"ok", true}, {"job", jobJson(*job, frames)}});
         });
         server.Post("/v5/local/jobs", [=, this](const http::Request& request,
                                                   http::Response& response) {
@@ -3902,7 +3945,7 @@ struct NodeApp::Impl {
             const std::string id = owner->CreatePreparedDraft(
                 body.value("name", ""), report, error);
             if (id.empty()) return failure(response, error);
-            reply(response, {{"ok", true}, {"job", JobJson(*owner->FindJob(id), false)}});
+            reply(response, {{"ok", true}, {"job", jobJson(*owner->FindJob(id), false)}});
         });
         server.Post("/v5/local/job-action", [=, this](const http::Request& request,
                                                         http::Response& response) {
@@ -3955,7 +3998,7 @@ struct NodeApp::Impl {
                 return failure(response, L"未知操作：" + Utf8ToWide(action), 422);
             }
             if (!ok) return failure(response, error);
-            reply(response, {{"ok", true}, {"job", JobJson(*owner->FindJob(id), false)},
+            reply(response, {{"ok", true}, {"job", jobJson(*owner->FindJob(id), false)},
                              {"notice", WideToUtf8(action == "start"
                                   ? owner->SourceChangeNotice(id) : std::wstring{})}});
         });
@@ -6058,18 +6101,28 @@ struct NodeApp::Impl {
 
     std::optional<Peer> AvailablePeer(const std::string& jobId = {}) {
         std::scoped_lock lock(stateMutex);
-        auto now = std::chrono::steady_clock::now();
-        const RenderJob* targetJob = nullptr;
-        if (!jobId.empty()) {
-            auto found = std::find_if(jobs.begin(), jobs.end(), [&](const RenderJob& job) {
-                return job.id == jobId;
-            });
-            if (found != jobs.end()) targetJob = &*found;
-        }
+        const auto found = std::find_if(jobs.begin(), jobs.end(), [&](const RenderJob& job) {
+            return job.id == jobId;
+        });
+        return AvailablePeerLocked(found == jobs.end() ? nullptr : &*found);
+    }
+
+    // Requires stateMutex. The peer holds a lease of any job.
+    bool LeasedLocked(const std::string& nodeId) const {
+        return std::any_of(jobs.begin(), jobs.end(), [&](const RenderJob& job) {
+            return std::any_of(job.frames.begin(), job.frames.end(),
+                [&](const FrameTask& frame) {
+                    return IsActiveFrameLease(frame.state) && frame.assignedNodeId == nodeId;
+                });
+        });
+    }
+
+    // Requires stateMutex.
+    std::optional<Peer> AvailablePeerLocked(const RenderJob* targetJob) const {
+        const auto now = std::chrono::steady_clock::now();
         for (const auto& [id, peer] : peers) {
-            if (!jobId.empty() && rejectedJobPeers.contains({jobId, peer.nodeId})) continue;
-            auto backoff = jobPeerBackoff.find({jobId, peer.nodeId});
-            if (!jobId.empty() && backoff != jobPeerBackoff.end() && now < backoff->second)
+            if (targetJob && (ActivePause(rejectedJobPeers, targetJob->id, peer.nodeId) ||
+                              ActivePause(jobPeerBackoff, targetJob->id, peer.nodeId)))
                 continue;
             if (targetJob && targetJob->Library() && !PeerAcceptsJob(*targetJob, peer)) continue;
             if (targetJob && !targetJob->projectTransfers.empty()) {
@@ -6082,17 +6135,10 @@ struct NodeApp::Impl {
                     });
                 if (participant == targetJob->projectTransfers.end()) continue;
             }
-            bool locallyLeased = std::any_of(jobs.begin(), jobs.end(), [&](const RenderJob& job) {
-                return std::any_of(job.frames.begin(), job.frames.end(),
-                    [&](const FrameTask& frame) {
-                        return IsActiveFrameLease(frame.state) &&
-                            frame.assignedNodeId == peer.nodeId;
-                    });
-            });
+            // The search through all frames comes last; it is the slow part.
             if (now - peer.lastSeen <= kPeerTimeout && peer.trusted && peer.shareEnabled &&
-                peer.rendererReady &&
-                peer.assigned == 0 && !locallyLeased &&
-                (!peer.idleReadyKnown || peer.idleReady))
+                peer.rendererReady && peer.assigned == 0 &&
+                (!peer.idleReadyKnown || peer.idleReady) && !LeasedLocked(peer.nodeId))
                 return peer;
         }
         return std::nullopt;
@@ -6103,17 +6149,127 @@ struct NodeApp::Impl {
         const auto job = std::find_if(jobs.begin(), jobs.end(), [&](const RenderJob& candidate) {
             return candidate.id == jobId;
         });
-        if (job != jobs.end()) {
-            if (job->projectTransfers.empty()) return false;
-            return std::any_of(
-                job->projectTransfers.begin(), job->projectTransfers.end(),
-                [&](const ProjectTransfer& transfer) {
-                    const bool ready = transfer.state == ProjectTransferState::Completed ||
-                                       transfer.state == ProjectTransferState::Cached;
-                    return ready && !rejectedJobPeers.contains({jobId, transfer.nodeId});
-                });
+        return job != jobs.end() && HasNonRejectedParticipantLocked(*job);
+    }
+
+    // Requires stateMutex.
+    bool HasNonRejectedParticipantLocked(const RenderJob& job) const {
+        return std::any_of(
+            job.projectTransfers.begin(), job.projectTransfers.end(),
+            [&](const ProjectTransfer& transfer) {
+                return (transfer.state == ProjectTransferState::Completed ||
+                        transfer.state == ProjectTransferState::Cached) &&
+                    !ActivePause(rejectedJobPeers, job.id, transfer.nodeId);
+            });
+    }
+
+    // A frame that the scheduler may assign now. Requires stateMutex.
+    static bool WaitsForComputer(const RenderJob& job, const FrameTask& frame) {
+        return frame.state == TaskState::Pending &&
+            (job.stage == JobStage::Rendering ||
+             (job.stage == JobStage::Testing &&
+              std::find(job.testFrames.begin(), job.testFrames.end(), frame.frame) !=
+                  job.testFrames.end()));
+    }
+
+    // Older computers refuse frame 0 of a copied project, so the computer that
+    // submitted it renders this frame. Library jobs have no such limit.
+    static bool OnlyLocal(const RenderJob& job, int frame) {
+        return frame == 0 && !job.Library();
+    }
+
+    // Whether any computer can take a frame of this job now. The scheduler asks
+    // before it reserves frames, so a job that has to wait costs almost
+    // nothing and never stands in the way of the next one. Requires stateMutex.
+    bool CanStartLocked(const RenderJob& job) const {
+        const auto first = std::find_if(job.frames.begin(), job.frames.end(),
+            [&](const FrameTask& frame) { return WaitsForComputer(job, frame); });
+        if (first == job.frames.end()) return false;
+        if (AvailablePeerLocked(&job)) return true;
+        if (workerAssigned.load() != 0) return false;
+        if (job.Library()) {
+            const auto retry = localLibraryRetryAt.find(job.id);
+            if (retry != localLibraryRetryAt.end() &&
+                std::chrono::steady_clock::now() < retry->second)
+                return false;
         }
-        return false;
+        // Test frames prove the other computers, so they wait for one of them.
+        return job.stage != JobStage::Testing || OnlyLocal(job, first->frame) ||
+            !HasNonRejectedParticipantLocked(job);
+    }
+
+    // Requires stateMutex.
+    std::vector<DispatchNote> DispatchNotesLocked(const RenderJob& job) const {
+        std::vector<DispatchNote> notes;
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& transfer : job.projectTransfers) {
+            if (transfer.state == ProjectTransferState::Excluded) continue;
+            DispatchNote note{transfer.nodeId, transfer.nodeName, {}, {}};
+            auto set = [&](const char* state, const std::wstring& detail) {
+                note.state = state;
+                note.detail = WideToUtf8(detail);
+            };
+            const auto peer = peers.find(transfer.nodeId);
+            const PeerPause* rejected = ActivePause(rejectedJobPeers, job.id, transfer.nodeId);
+            const PeerPause* backoff = ActivePause(jobPeerBackoff, job.id, transfer.nodeId);
+            const std::wstring problem =
+                peer == peers.end() ? std::wstring{} : PeerJobProblem(job, peer->second);
+            if (peer == peers.end() || now - peer->second.lastSeen > kPeerTimeout)
+                set("offline", L"离线，或 RenderMesh 没有运行");
+            else if (!problem.empty())
+                set("unavailable", problem);
+            else if (transfer.state != ProjectTransferState::Completed &&
+                     transfer.state != ProjectTransferState::Cached)
+                set("not_ready", transfer.error.empty()
+                        ? L"还没有准备好这个工程" : Utf8ToWide(transfer.error));
+            else if (rejected)
+                set("rejected", L"渲染不了这个任务：" + Utf8ToWide(rejected->reason) + L"（" +
+                        std::to_wstring(std::max<long long>(1,
+                            std::chrono::ceil<std::chrono::minutes>(
+                                rejected->until - now).count())) + L" 分钟后自动重试）");
+            else if (peer->second.assigned != 0 || LeasedLocked(transfer.nodeId))
+                set("busy", L"正在渲染其他任务");
+            else if (peer->second.idleReadyKnown && !peer->second.idleReady)
+                set("in_use", L"有人在使用，空闲后接单");
+            else if (backoff)
+                set("retry_later", L"几秒后重试：" + Utf8ToWide(backoff->reason));
+            else
+                set("ready", L"可以接单");
+            notes.push_back(std::move(note));
+        }
+        return notes;
+    }
+
+    // Requires stateMutex.
+    WaitingInfo WaitingLocked(const RenderJob& job) const {
+        bool waits = false;
+        for (const auto& frame : job.frames) {
+            if (frame.state == TaskState::Assigned || frame.state == TaskState::Rendering)
+                return {};
+            waits = waits || WaitsForComputer(job, frame);
+        }
+        if (!waits) return {};
+        if (job.Library()) {
+            if (owner->GetConfig().sharedLibraryId != job.libraryId ||
+                !owner->GetConfig().UsesLibrary())
+                return {L"任务在另一个 NAS 共享库里，本机现在没有使用它", false};
+            if (const LibraryStatus status = CurrentLibraryStatus(); !status.Online())
+                return {status.message, false};
+        }
+        if (CanStartLocked(job)) return {L"正在分配电脑", true};
+        const auto notes = DispatchNotesLocked(job);
+        std::wstring reason;
+        size_t named = 0;
+        for (const auto& note : notes) {
+            if (++named > 6) break;
+            reason += (reason.empty() ? L"" : L"；") + Utf8ToWide(note.name) + L"：" +
+                Utf8ToWide(note.detail);
+        }
+        if (notes.size() > 6)
+            reason += L"；还有 " + std::to_wstring(notes.size() - 6) + L" 台";
+        if (workerAssigned.load() != 0)
+            reason += (reason.empty() ? L"" : L"；") + std::wstring(L"本机正在渲染其他任务");
+        return {reason.empty() ? L"没有可用的电脑" : reason, false};
     }
 
     bool VerifyRemotePeer(const Peer& peer, const Config& config, std::string& error,
@@ -6665,6 +6821,10 @@ struct NodeApp::Impl {
     }
 
     void SchedulerLoop() {
+        // Jobs without a usable computer in this round. The next job has its
+        // turn, so one job that cannot start never stops the others. The round
+        // ends with an assignment, and the first job is asked first again.
+        std::set<std::string> waiting;
         while (!stopRequested.load()) {
             if (RecoverLostAssignments()) {
                 PersistJobs();
@@ -6686,51 +6846,51 @@ struct NodeApp::Impl {
             {
                 std::scoped_lock lock(stateMutex);
                 size_t selected = jobs.size();
-                for (size_t j = 0; j < jobs.size(); ++j) {
-                    if (jobs[j].stage != JobStage::Rendering &&
-                        jobs[j].stage != JobStage::Testing)
-                        continue;
-                    if (jobs[j].Library() && jobs[j].libraryId != usableLibrary) continue;
-                    const bool pending = std::any_of(
-                        jobs[j].frames.begin(), jobs[j].frames.end(),
-                        [&](const FrameTask& frame) {
-                            return frame.state == TaskState::Pending &&
-                                (jobs[j].stage != JobStage::Testing ||
-                                 std::find(jobs[j].testFrames.begin(), jobs[j].testFrames.end(),
-                                           frame.frame) != jobs[j].testFrames.end());
-                        });
-                    if (!pending) continue;
-                    if (selected == jobs.size() || ui::DispatchesBefore(
-                            {Utf8ToWide(jobs[j].id), Utf8ToWide(jobs[j].name),
-                             jobs[j].priority, jobs[j].createdAt, jobs[j].finishedAt},
-                            {Utf8ToWide(jobs[selected].id), Utf8ToWide(jobs[selected].name),
-                             jobs[selected].priority, jobs[selected].createdAt,
-                             jobs[selected].finishedAt}))
-                        selected = j;
+                while (true) {
+                    selected = jobs.size();
+                    for (size_t j = 0; j < jobs.size(); ++j) {
+                        if ((jobs[j].stage != JobStage::Rendering &&
+                             jobs[j].stage != JobStage::Testing) ||
+                            waiting.contains(jobs[j].id) ||
+                            (jobs[j].Library() && jobs[j].libraryId != usableLibrary))
+                            continue;
+                        if (selected == jobs.size() || ui::DispatchesBefore(
+                                {Utf8ToWide(jobs[j].id), Utf8ToWide(jobs[j].name),
+                                 jobs[j].priority, jobs[j].createdAt, jobs[j].finishedAt},
+                                {Utf8ToWide(jobs[selected].id), Utf8ToWide(jobs[selected].name),
+                                 jobs[selected].priority, jobs[selected].createdAt,
+                                 jobs[selected].finishedAt}))
+                            selected = j;
+                    }
+                    if (selected == jobs.size() || CanStartLocked(jobs[selected])) break;
+                    waiting.insert(jobs[selected].id);
                 }
                 if (selected != jobs.size()) {
                     jobIndex = selected;
                     jobCopy = jobs[selected];
                     const size_t wantedFrames = std::clamp(
                         jobs[selected].packageSize, size_t{1}, size_t{20});
+                    const bool localBusy = workerAssigned.load() != 0;
                     for (size_t f = 0; f < jobs[selected].frames.size() &&
                          frameIndices.size() < wantedFrames; ++f) {
-                        if (jobs[selected].frames[f].state != TaskState::Pending) continue;
-                        if (jobs[selected].stage == JobStage::Testing &&
-                            std::find(jobs[selected].testFrames.begin(),
-                                      jobs[selected].testFrames.end(),
-                                      jobs[selected].frames[f].frame) ==
-                                jobs[selected].testFrames.end())
+                        if (!WaitsForComputer(jobs[selected], jobs[selected].frames[f])) continue;
+                        // The other frames do not wait for a frame of this computer.
+                        if (localBusy && OnlyLocal(jobs[selected], jobs[selected].frames[f].frame))
                             continue;
                         jobs[selected].frames[f].state = TaskState::Dispatching;
                         frameIndices.push_back(f);
                         frameCopies.push_back(jobs[selected].frames[f]);
                     }
                     found = !frameIndices.empty();
+                    if (!found) {
+                        waiting.insert(jobCopy.id);
+                        continue;
+                    }
                 }
             }
             stageGate.unlock();
             if (!found) {
+                waiting.clear();
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
                 continue;
             }
@@ -6738,7 +6898,7 @@ struct NodeApp::Impl {
             // a pending job is selected. Re-evaluate it now that the job is known
             // so a deterministic rejection from this peer is fenced for the rest
             // of this job while other compatible peers remain eligible.
-            const bool forceLocalFrameZero = frameCopies.front().frame == 0;
+            const bool forceLocalFrameZero = OnlyLocal(jobCopy, frameCopies.front().frame);
             if (forceLocalFrameZero && frameIndices.size() > 1) {
                 std::scoped_lock lock(stateMutex);
                 for (size_t index = 1; index < frameIndices.size(); ++index) {
@@ -6767,6 +6927,7 @@ struct NodeApp::Impl {
             }
             auto jobCancelled = JobCancellation(jobCopy.id);
             bool handled = false;
+            bool assigned = false, waits = false;
             // Persist and notify only when an assignment really changed; a
             // reservation that goes back to Pending leaves the stored job as is.
             bool stateChanged = false;
@@ -6828,7 +6989,7 @@ struct NodeApp::Impl {
                             frame.error.clear();
                         }
                     }
-                    handled = true;
+                    handled = assigned = true;
                 } else {
                     bool retryable = dispatchError.starts_with("retry: ");
                     bool explicitlyPermanent = dispatchError.starts_with("permanent: ");
@@ -6839,10 +7000,11 @@ struct NodeApp::Impl {
                     std::scoped_lock lock(stateMutex);
                     if (!jobCancelled->load()) {
                         auto decision = std::make_pair(jobCopy.id, peer->nodeId);
-                        if (permanentlyRejected) rejectedJobPeers.emplace(decision);
+                        if (permanentlyRejected)
+                            RejectPeer(jobCopy.id, peer->nodeId, visibleError);
                         else if (retryable)
-                            jobPeerBackoff[decision] = std::chrono::steady_clock::now() +
-                                std::chrono::seconds(5);
+                            jobPeerBackoff[decision] = {std::chrono::steady_clock::now() +
+                                std::chrono::seconds(5), visibleError};
                     }
                     LogWarning("worker unavailable for job " + jobCopy.id + "; node=" +
                                peer->nodeId + "; " + visibleError.substr(0, 2048));
@@ -6888,7 +7050,7 @@ struct NodeApp::Impl {
                 handled = true;
             }
             if (!handled && jobCopy.stage == JobStage::Testing && !jobCancelled->load() &&
-                HasNonRejectedProjectParticipant(jobCopy.id)) {
+                !forceLocalFrameZero && HasNonRejectedProjectParticipant(jobCopy.id)) {
                 {
                     std::scoped_lock lock(stateMutex);
                     for (size_t frameIndex : frameIndices) {
@@ -6897,8 +7059,7 @@ struct NodeApp::Impl {
                             jobs[jobIndex].frames[frameIndex].state = TaskState::Pending;
                     }
                 }
-                handled = true;
-                Sleep(250);
+                handled = waits = true;
             }
             int expectedAssigned = 0;
             bool localPause = false;
@@ -6966,6 +7127,7 @@ struct NodeApp::Impl {
                     }
                 }
                 stateChanged = stateChanged || localReserved;
+                assigned = assigned || localReserved;
                 if (localReserved) {
                     std::scoped_lock workLock(workMutex);
                     work.push(std::move(item));
@@ -6994,8 +7156,10 @@ struct NodeApp::Impl {
                         }
                     }
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                waits = true;
             }
+            if (assigned) waiting.clear();
+            else if (waits) waiting.insert(jobCopy.id);
             if (stateChanged) {
                 PersistJobs(jobCopy.id);
                 Notify();
@@ -7428,6 +7592,7 @@ struct NodeApp::Impl {
                 request.outputDir = item.outputDir;
                 request.artifactDir = item.artifactDir;
                 request.requiredVersion = item.softwareVersion;
+                request.requiredEngine = item.renderEngine;
                 request.knownMissing = manifest.knownMissing;
                 for (const auto& frame : item.frames) request.frames.push_back(frame.frame);
                 request.outputFormat = item.outputFormat;
@@ -7449,8 +7614,9 @@ struct NodeApp::Impl {
                 if (stopRequested.load() || finishCurrentThenStop.load()) {
                     rest = LibraryOutcome::Retry;
                 } else if (!rendered) {
-                    ClassifyLibraryFailure(library, manifest, result.error, rest, restError,
-                                           transient);
+                    ClassifyLibraryFailure(library, manifest, item.softwareVersion,
+                                           result.rendererVersion, result.error, rest,
+                                           restError, transient);
                 }
             }
         }
@@ -7490,16 +7656,31 @@ struct NodeApp::Impl {
     // Decides whether a failed Blender run is the fault of the project, of this
     // computer or of the network.
     void ClassifyLibraryFailure(const SharedLibrary& library, const LibraryManifest& manifest,
+                                const std::string& projectVersion,
+                                const std::string& rendererVersion,
                                 const std::wstring& blenderError, LibraryOutcome& outcome,
                                 std::wstring& message, bool& transient) {
-        const size_t version = blenderError.find(L"RENDERMESH_VERSION ");
-        if (version != std::wstring::npos) {
-            const std::wstring values = blenderError.substr(
-                version + 19, blenderError.find_first_of(L"\r\n", version) - version - 19);
-            const size_t space = values.find(L' ');
+        // The text of the script is part of a Python traceback, so the last
+        // occurrence is the message itself.
+        auto marked = [&](std::wstring_view marker) -> std::optional<std::wstring> {
+            const size_t at = blenderError.rfind(marker);
+            if (at == std::wstring::npos) return std::nullopt;
+            std::wstring text = blenderError.substr(at + marker.size());
+            while (!text.empty() && std::iswspace(text.back())) text.pop_back();
+            for (size_t line = 0; (line = text.find(L'\n', line)) != std::wstring::npos;)
+                text.replace(line, 1, L"；");
+            return text;
+        };
+        // A different version is allowed. When the picture could be wrong or
+        // Blender cannot open the project, other computers render the job.
+        const bool otherVersion = !rendererVersion.empty() && !projectVersion.empty() &&
+            rendererVersion != projectVersion;
+        const std::wstring versions = L"本机的 Blender " + Utf8ToWide(rendererVersion) +
+            L" 渲染不了这个 Blender " + Utf8ToWide(projectVersion) + L" 工程";
+        if (const auto reason = marked(L"RENDERMESH_INCOMPATIBLE ")) {
             outcome = LibraryOutcome::NoAccess;
-            message = L"Blender 版本不一致：工程需要 " + values.substr(0, space) + L"，本机是 " +
-                (space == std::wstring::npos ? L"未知" : values.substr(space + 1));
+            message = (otherVersion ? versions : std::wstring(L"本机渲染不了这个工程")) +
+                L"：" + *reason;
             return;
         }
         const LibraryStatus status = ProbeLibrary(library);
@@ -7514,14 +7695,20 @@ struct NodeApp::Impl {
             message = verdict.message;
             return;
         }
-        const size_t unreadable = blenderError.find(L"RENDERMESH_UNREADABLE ");
-        if (unreadable != std::wstring::npos) {
+        if (const auto files = marked(L"RENDERMESH_UNREADABLE ")) {
             outcome = LibraryOutcome::NoAccess;
-            std::wstring files = blenderError.substr(unreadable + 22);
-            while (!files.empty() && std::iswspace(files.back())) files.pop_back();
-            for (size_t at = 0; (at = files.find(L'\n', at)) != std::wstring::npos;)
-                files.replace(at, 1, L"；");
-            message = L"本机读不到工程需要的素材，已停止以免渲染出缺贴图的画面：" + files;
+            message = L"本机读不到工程需要的素材，已停止以免渲染出缺贴图的画面：" + *files;
+            return;
+        }
+        if (blenderError.find(L"No usable Cycles GPU device") != std::wstring::npos) {
+            outcome = LibraryOutcome::NoAccess;
+            message = L"本机的 Blender 没有可用的 Cycles GPU，请在 Blender 偏好设置里启用";
+            return;
+        }
+        if (otherVersion) {
+            outcome = LibraryOutcome::NoAccess;
+            message = versions + L"：" +
+                blenderError.substr(blenderError.size() - std::min<size_t>(blenderError.size(), 400));
             return;
         }
         transient = LooksLikeFileProblem(blenderError);
@@ -8816,7 +9003,7 @@ bool NodeApp::ResumeStoppedJob(const std::string& jobId, std::wstring& error) {
     {
         std::scoped_lock lock(impl_->stateMutex);
         std::erase_if(impl_->rejectedJobPeers,
-            [&](const auto& entry) { return entry.first == jobId; });
+            [&](const auto& entry) { return entry.first.first == jobId; });
         std::erase_if(impl_->jobPeerBackoff,
             [&](const auto& entry) { return entry.first.first == jobId; });
     }
@@ -8938,6 +9125,7 @@ bool NodeApp::RetryFrame(
         if (job != impl_->jobs.end()) *job = std::move(previous);
         return false;
     }
+    impl_->ForgetPeerPauses(jobId);
     impl_->JobCancellation(jobId)->store(false);
     impl_->Notify();
     LogInfo("failed frame requeued; job=" + jobId + "; task=" + taskId);
@@ -9793,8 +9981,51 @@ bool NodeApp::ExcludeProjectTransfer(
     return true;
 }
 
+std::vector<DispatchNote> NodeApp::DispatchNotes(const std::string& jobId) const {
+    std::scoped_lock lock(impl_->stateMutex);
+    for (const auto& job : impl_->jobs)
+        if (job.id == jobId) return impl_->DispatchNotesLocked(job);
+    return {};
+}
+
+WaitingInfo NodeApp::Waiting(const std::string& jobId) const {
+    std::scoped_lock lock(impl_->stateMutex);
+    for (const auto& job : impl_->jobs)
+        if (job.id == jobId) return impl_->WaitingLocked(job);
+    return {};
+}
+
+std::map<std::string, WaitingInfo> NodeApp::WaitingJobs() const {
+    std::map<std::string, WaitingInfo> waiting;
+    std::scoped_lock lock(impl_->stateMutex);
+    for (const auto& job : impl_->jobs) {
+        if (job.stage != JobStage::Testing && job.stage != JobStage::Rendering) continue;
+        if (auto info = impl_->WaitingLocked(job); !info.reason.empty())
+            waiting.emplace(job.id, std::move(info));
+    }
+    return waiting;
+}
+
 bool NodeApp::RetryProjectTransfer(
     const std::string& jobId, const std::string& nodeId, std::wstring& error) {
+    {
+        // The computer was repaired: do not wait for the end of its rejection.
+        std::scoped_lock lock(impl_->stateMutex);
+        const size_t ended = impl_->rejectedJobPeers.erase({jobId, nodeId}) +
+            impl_->jobPeerBackoff.erase({jobId, nodeId});
+        const auto job = std::find_if(impl_->jobs.begin(), impl_->jobs.end(),
+            [&](const RenderJob& value) { return value.id == jobId; });
+        if (ended && job != impl_->jobs.end() &&
+            std::any_of(job->projectTransfers.begin(), job->projectTransfers.end(),
+                [&](const ProjectTransfer& value) {
+                    return value.nodeId == nodeId &&
+                        (value.state == ProjectTransferState::Completed ||
+                         value.state == ProjectTransferState::Cached);
+                })) {
+            LogInfo("computer may render the job again; job=" + jobId + "; node=" + nodeId);
+            return true;
+        }
+    }
     {
         std::scoped_lock lock(impl_->stateMutex);
         auto job = std::find_if(impl_->jobs.begin(), impl_->jobs.end(),
@@ -9967,7 +10198,7 @@ bool NodeApp::SetJobParticipants(
     {
         std::scoped_lock lock(impl_->stateMutex);
         std::erase_if(impl_->rejectedJobPeers, [&](const auto& entry) {
-            return entry.first == jobId && selected.contains(entry.second);
+            return entry.first.first == jobId && selected.contains(entry.first.second);
         });
         std::erase_if(impl_->jobPeerBackoff, [&](const auto& entry) {
             return entry.first.first == jobId && selected.contains(entry.first.second);

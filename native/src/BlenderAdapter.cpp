@@ -340,7 +340,13 @@ def gather():
                            if path_key(path) not in packed and os.path.exists(path)]
         directory = os.path.normcase(os.path.normpath(os.path.dirname(row['path'])))
         row['in_tex'] = has_tex and inside(directory, tex_root)
-    return rows
+    # Images do not contain audio. A sound file that is missing or only on this
+    # computer must not stop the job or the other computers.
+    for row in rows:
+        if row['kind'] == 'sound' and row['missing']:
+            warnings.append('Audio file is missing (images do not need it): ' + row['path'])
+            row['missing'] = []
+    return [row for row in rows if not (nas and row['kind'] == 'sound')]
 
 def packable(row):
     item = row['item']
@@ -527,6 +533,9 @@ def prepare_for_nas(rows):
         os.path.basename(path) for path in
         bpy.utils.blend_paths(absolute=True, packed=True, local=False)
         if path and not is_runtime_resource(path) and not file_is_readable(path)} |
+        # Computers with an earlier release still check the sound files.
+        {os.path.basename(resolve(item.filepath, item)) for item in bpy.data.sounds
+         if item.filepath and not item.packed_file} |
         # Accepted by the user although other computers cannot read them.
         {os.path.basename(value['path']) for value in missing + unpacked})
     report['nas_copies'] = [{'from': source, 'to': target}
@@ -782,13 +791,40 @@ def require_library():
     if options and not os.path.isdir(output_dir):
         raise OSError('No such file or directory: the NAS library is away: ' + output_dir)
 
+def undefined_nodes():
+    trees = list(bpy.data.node_groups)
+    for collection in (bpy.data.materials, bpy.data.worlds, bpy.data.lights):
+        trees.extend(value.node_tree for value in collection if getattr(value, 'node_tree', None))
+    trees.extend(tree for tree in map(compositor_tree, bpy.data.scenes) if tree)
+    found = {f'{tree.name}/{node.name}' for tree in trees for node in tree.nodes
+             if getattr(node, 'bl_idname', '') == 'NodeUndefined' or node.type == 'UNDEFINED'}
+    return sorted(found)
+
+def check_other_version(version):
+    # Another Blender version is welcome when it really can render the project.
+    print(f'RenderMesh: Blender {version} renders a project of Blender {options["version"]}')
+    problems = []
+    if os.path.basename(bpy.data.filepath).lower() != options['project'].lower():
+        problems.append('Blender did not open the project')
+    family = lambda name: 'EEVEE' if name.startswith('BLENDER_EEVEE') else name
+    if options['engine'] and family(scene.render.engine) != family(options['engine']):
+        problems.append(f'render engine {options["engine"]} is not available')
+    nodes = undefined_nodes()
+    if nodes:
+        problems.append('unknown nodes: ' + ', '.join(nodes[:8]))
+    if problems:
+        raise RuntimeError('RENDERMESH_' + 'INCOMPATIBLE ' + '\n'.join(problems))
+
 def check_nas_project():
     version = f'{bpy.app.version[0]}.{bpy.app.version[1]}'
     if version != options['version']:
-        raise RuntimeError(f'RENDERMESH_VERSION {options["version"]} {version}')
+        check_other_version(version)
     # Blender renders missing files as pink surfaces without an error. Every
     # file must be readable on this computer, except those the user accepted.
     accepted = {name.lower() for name in options['known_missing']}
+    # Audio is not part of an image, so a missing sound file does not matter.
+    accepted |= {os.path.basename(item.filepath.replace('\\', '/')).lower()
+                 for item in bpy.data.sounds if item.filepath}
     paths = bpy.utils.blend_paths(absolute=True, packed=True, local=False)
     for attempt in range(4):
         unreadable = [path for path in paths if path and not is_runtime_resource(path) and
@@ -797,7 +833,7 @@ def check_nas_project():
         if not unreadable:
             return
         time.sleep(1 + attempt)
-    raise RuntimeError('RENDERMESH_UNREADABLE ' + '\n'.join(unreadable[:5]))
+    raise RuntimeError('RENDERMESH_' + 'UNREADABLE ' + '\n'.join(unreadable[:5]))
 
 def enable_cycles_gpu():
     preferences = bpy.context.preferences.addons['cycles'].preferences
@@ -979,6 +1015,22 @@ except Exception:
 persist()
 kernel32.CloseHandle(phase_mutex)
 )PY";
+
+// Blender starts its output with a line such as "Blender 5.3.1 (hash ...)".
+std::string BlenderVersionInLog(std::string_view log) {
+    constexpr std::string_view name = "Blender ";
+    for (size_t at = log.find(name); at != std::string_view::npos; at = log.find(name, at + 1)) {
+        if (at && log[at - 1] != '\n') continue;
+        size_t end = at + name.size();
+        size_t dots = 0;
+        while (end < log.size() && (std::isdigit(static_cast<unsigned char>(log[end])) ||
+                                    (log[end] == '.' && ++dots < 2)))
+            ++end;
+        const std::string version(log.substr(at + name.size(), end - at - name.size()));
+        if (dots && version.find('.') > 0 && version.back() != '.') return version;
+    }
+    return {};
+}
 
 constexpr size_t kMaxFrameLogBytes = 4 * 1024 * 1024;
 
@@ -1544,7 +1596,8 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
     }
     if (nas && !WriteFileText(options, json{
             {"artifact_dir", WideToUtf8(artifactDir.wstring())},
-            {"version", request.requiredVersion},
+            {"version", request.requiredVersion}, {"engine", request.requiredEngine},
+            {"project", WideToUtf8(request.project.filename().wstring())},
             {"known_missing", request.knownMissing}}.dump())) {
         error = L"无法写入批量渲染参数";
         return false;
@@ -1677,6 +1730,7 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
     stopMarkerThread.join();
     CloseHandle(phaseMutex);
     collectProgress(true);
+    result.rendererVersion = BlenderVersionInLog(ReadFileText(log));
     if (frameLogs.empty()) {
         // Blender failed before the first frame marker: keep its whole output.
         std::string fallback = "RenderMesh Blender log - frame " + std::to_string(frames.front()) +

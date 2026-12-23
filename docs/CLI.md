@@ -1,6 +1,6 @@
 # 命令行指南
 
-适用于 RenderMesh 0.3.0-nas.2。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
+适用于 RenderMesh 0.3.0-nas.3。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
 
 这份手册已经编进程序，不用联网：`RenderMesh.exe -help` 显示全文，`RenderMesh.exe submit -help` 只看一个命令。
 
@@ -11,6 +11,7 @@
 - [流程二：NAS 模式，从提交到出图](#流程二nas-模式从提交到出图)
 - [流程三：批量提交一个文件夹](#流程三批量提交一个文件夹)
 - [流程四：排查失败帧](#流程四排查失败帧)
+- [流程五：任务不动时怎么恢复](#流程五任务不动时怎么恢复)
 - [命令参考](#命令参考)
 - [JSON 字段](#json-字段)
 - [退出码和常见错误](#退出码和常见错误)
@@ -146,6 +147,48 @@ $failed | Format-Table frame, node, error -Wrap | Out-Host
 
 如果只在某一台电脑上失败，用 `workers` 把它移出这个任务，再重试。
 
+## 流程五：任务不动时怎么恢复
+
+任务停在 `testing` 或 `rendering`，帧一直是 `pending` 时，先看原因。`Waiting:` 一行说明每台电脑为什么没有接单，`workers` 列出每台电脑的状态：
+
+```powershell
+.\RenderMesh.exe jobs | Out-Host
+.\RenderMesh.exe job $jobId | Out-Host
+.\RenderMesh.exe workers $jobId | Out-Host
+```
+
+| `dispatch` | 意思 | 怎么恢复 |
+| --- | --- | --- |
+| `ready` | 可以接单，马上会分配 | 不用处理 |
+| `busy` | 正在渲染其他任务 | 等待；急的任务用 `priority <任务 ID> high` |
+| `in_use` | 有人在使用这台电脑 | 空闲后自动接单；需要时在那台电脑上用 `settings set --idle` 调小等待时间 |
+| `offline` | 离线，或 RenderMesh 没有运行 | 打开那台电脑上的 RenderMesh |
+| `unavailable` | 没有共享、没有 Blender、没有连上同一个 NAS 共享库 | 按说明在那台电脑上处理，之后自动继续 |
+| `not_ready` | 还没有确认能读取工程 | 看说明，处理后用 `workers <任务 ID> --retry <电脑>` |
+| `retry_later` | 刚才连接失败 | 几秒后自动重试 |
+| `rejected` | 这台电脑渲染不了这个任务，说明里有原因 | 10 分钟后自动重试。处理好以后用 `workers <任务 ID> --retry <电脑>` 立即重试，或用 `--remove` 移出 |
+
+一个任务在等待时，不影响排在它后面的任务。测试帧会等参与的电脑来渲染；不想等时，把参与的电脑全部移出，由提交电脑自己渲染，之后再加回：
+
+<!-- check: wait-for-peer -->
+```powershell
+$waiting = (.\RenderMesh.exe submit "\\nas\media\Projects\shot010\shot.blend" --name waiting --wait --json | ConvertFrom-Json).job.id
+$workers = ((.\RenderMesh.exe workers $waiting --json | ConvertFrom-Json).workers | Where-Object selected).node_id -join ','
+.\RenderMesh.exe workers $waiting --remove "$workers" | Out-Host
+.\RenderMesh.exe test $waiting --frames 1-4 --test-frames 1 --wait | Out-Host
+.\RenderMesh.exe workers $waiting --add "$workers" | Out-Host
+.\RenderMesh.exe start $waiting --wait | Out-Host
+```
+
+### 0.3.0-nas.2 和更早的版本
+
+这些版本里，排在最前的任务派不出去时，后面的任务全部停在 `pending`，也没有日志。测试帧里有第 0 帧、又有参与电脑的任务一定会这样。更新**提交电脑**就能解决。暂时不能更新时，用下面的方法恢复，任务和成片都不会丢：
+
+1. 找到堵住的任务：`jobs` 里 `testing` 或 `rendering`、创建最早（有 `high` 时先看 `high`）的那一个。
+2. `stop <任务 ID>`。排在后面的任务立即开始。
+3. 要继续渲染它：先用 `workers <任务 ID> --remove "<全部参与电脑>"` 移出参与电脑，再 `resume <任务 ID>`。第 0 帧由提交电脑渲染。
+4. 第 0 帧完成后，用 `workers <任务 ID> --add "<这些电脑>"` 加回。不要提前加回，否则又会停住。
+
 ## 命令参考
 
 方括号里的是可选项，`|` 表示二选一。
@@ -208,13 +251,13 @@ $second = (.\RenderMesh.exe submit "D:\Projects\shot.blend" --name shot020 --wai
 workers <job-id> [--add <list>] [--remove <list>] [--retry <list>]
 ```
 
-不带选项时列出每台电脑、状态，以及不能参与的原因。列表用逗号分隔，可以写电脑名称或节点 ID，在 PowerShell 里要加引号，例如 `"RENDER-02,RENDER-03"`；名称重复时要写节点 ID。已完成的任务不能修改。
+不带选项时列出每台电脑、状态，以及不能参与或暂时没有接单的原因。列表用逗号分隔，可以写电脑名称或节点 ID，在 PowerShell 里要加引号，例如 `"RENDER-02,RENDER-03"`；名称重复时要写节点 ID。已完成的任务不能修改。
 
 | 参数 | 含义 |
 | --- | --- |
 | `--add <list>` | 让这些电脑参与 |
 | `--remove <list>` | 不再给这些电脑派新的帧；正在渲染的当前帧会完成 |
-| `--retry <list>` | 失败后重新检查或同步 |
+| `--retry <list>` | 失败后重新检查或同步；也结束“渲染不了这个任务”的等待，立即再试 |
 
 ```powershell
 .\RenderMesh.exe workers $second | Out-Host
@@ -453,7 +496,7 @@ update install
 
 `update` 在同组电脑上查找更新的版本。`update install` 下载、校验、替换程序并按原来的方式重新启动，数据目录和 `serve` 方式不变；新版本启动失败会自动换回旧版本。安装前先让本机的渲染停下来。
 
-带后缀的版本（例如 `0.3.0-nas.2`）不参与局域网更新，要手动替换程序文件。
+带后缀的版本（例如 `0.3.0-nas.3`）不参与局域网更新，要手动替换程序文件。
 
 ```powershell
 .\RenderMesh.exe update | Out-Host
@@ -476,7 +519,7 @@ update install
 | `wait` 及 `--wait` | `job`；`retry --frame --wait` 另有 `frame` |
 | `log` | `frame`、`state`、`node`、`error`、`output`、`log_file`、`log` |
 | `output` | `job_id`、`stage`、`output_directory`、`frames`：`frame`、`output`、`artifacts` |
-| `workers` | `workers`：`node_id`、`name`、`selected`、`state`、`detail` |
+| `workers` | `workers`：`node_id`、`name`、`selected`、`state`、`detail`、`dispatch`、`dispatch_detail`（见[流程五](#流程五任务不动时怎么恢复)） |
 | `delete` | `deleted` |
 | `status` | `node`、`peers` |
 | `peers` | `peers`；`connect` 返回 `message` |
@@ -501,6 +544,7 @@ update install
 | `frame_first`、`frame_last`、`package_size`、`test_frames` | 帧范围、每包帧数、测试帧 |
 | `frames_total`、`frames_completed`、`frames_failed`、`frames_active`、`frames_stopped` | 各状态的帧数 |
 | `render_engine`、`version`、`output_format` | 渲染引擎、Blender 版本、输出格式 |
+| `waiting` | 已经开始的任务为什么没有帧在渲染；正在渲染或不需要等待时为空 |
 | `created_at`、`finished_at` | 创建和结束时间 |
 | `transfers` | 参与的电脑：`node_id`、`node_name`、`state`、`error` |
 | `frames` | 只在 `job` 命令里：`frame`、`state`、`node`、`error`、`started_at`、`ended_at`、`output`、`artifacts` |
@@ -538,7 +582,9 @@ NAS 断开时任务保持原来的状态，帧停在 `pending`，恢复后自动
 | `所选位置在本机硬盘上，其他电脑读不到` | NAS 共享库和输出位置要选 NAS 上的文件夹 |
 | `Windows 还没有登录这台 NAS` | 在资源管理器里打开该共享并登录，勾选记住凭据；`serve` 要用同一个 Windows 账号运行 |
 | `素材在提交后被修改` | 有人改了 NAS 上的素材，任务停下以免前后帧不一致。放回原文件（保留原来的修改时间）后 `retry`，或重新提交 |
-| `Blender 版本不一致` | 给那台电脑装上相同主、次版本的 Blender，或用 `workers --remove` 移出 |
+| 帧一直是 `pending` | 看 `job` 的 `Waiting:` 和 `workers`，按[流程五](#流程五任务不动时怎么恢复)处理 |
+| `本机的 Blender … 渲染不了这个 Blender … 工程` | 那台电脑的 Blender 版本不同，而且打不开工程，或缺少工程用到的节点、渲染引擎。其他电脑会继续渲染。给它装上工程所用的版本后运行 `workers <任务 ID> --retry <电脑>`，或用 `--remove` 移出 |
+| `Blender 版本和工程不同，而且该电脑的 RenderMesh 较旧` | 把那台电脑更新到 0.3.0-nas.3 或更高版本。旧版本只接受与工程相同的 Blender |
 | `本机正在渲染`（更新时） | 等当前任务包完成，或先 `stop` 任务 |
 
 控制接口只接受本机回环地址，并检查数据目录里的凭证。不要把 `config.json` 放进脚本仓库。网络权限边界见[安全说明](SECURITY.md)。

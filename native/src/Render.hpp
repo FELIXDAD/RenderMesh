@@ -22,10 +22,12 @@ struct RenderPackageRequest {
     std::vector<OutputTarget> outputs;
     // Company NAS mode: images are written here, below the job folder of the
     // library, while `outputDir` keeps the small control files on this
-    // computer. The project must open with `requiredVersion` and every file it
-    // needs must be readable, except the names in `knownMissing`.
+    // computer. Every file the picture needs must be readable, except the
+    // names in `knownMissing`. With another version than `requiredVersion`,
+    // the project must also open without unknown nodes and engines.
     fs::path artifactDir;
     std::string requiredVersion;
+    std::string requiredEngine;
     std::vector<std::string> knownMissing;
     // Remote work stops after the current frame when the user returns.
     bool stopAfterCurrentOnActivity = false;
@@ -44,6 +46,7 @@ struct RenderPackageResult {
     std::map<int, std::vector<RenderArtifact>> completed;
     std::map<int, fs::path> frameLogs;
     std::wstring error;
+    std::string rendererVersion;  // major.minor of the Blender that ran
 };
 
 class RenderAdapter {

@@ -33,7 +33,7 @@ using json = nlohmann::json;
 // numeric versions take one. A suffix keeps a special build out of that. Test
 // builds set RM_APP_VERSION to exercise the update itself.
 #ifndef RM_APP_VERSION
-#define RM_APP_VERSION "0.3.0-nas.2"
+#define RM_APP_VERSION "0.3.0-nas.3"
 #endif
 inline constexpr char kRenderMeshAppVersion[] = RM_APP_VERSION;
 inline constexpr int kBlenderFrameMin = 0;
@@ -276,7 +276,7 @@ struct PreflightReport {
     bool validationSkippedByUser = false;
     std::string software;          // RenderAdapter::Id()
     std::string sceneName;
-    std::string softwareVersion;   // major.minor; workers must match it
+    std::string softwareVersion;   // major.minor of the Blender that saved the job
     std::string renderEngine;
     std::string outputFormat;
     std::string outputExtension;
@@ -578,6 +578,19 @@ struct SharedLibrary;
 struct LibraryStatus;
 struct CompanyDefaults;
 
+// Why a computer does or does not get frames of a job at this moment.
+struct DispatchNote {
+    std::string nodeId;
+    std::string name;
+    // ready, busy, in_use, offline, unavailable, not_ready, retry_later, rejected
+    std::string state;
+    std::string detail;
+};
+struct WaitingInfo {
+    std::wstring reason;  // empty while frames render, or when nothing is left
+    bool ready = false;   // a computer is free; the assignment follows at once
+};
+
 // True when the peer can take part in this job: it accepts project copies, or,
 // for a job of the shared NAS library, it is connected to the same library.
 bool PeerAcceptsJob(const RenderJob& job, const Peer& peer);
@@ -671,6 +684,10 @@ public:
     // Tells that the original project was saved again after the submission; the
     // job keeps the submitted version. Empty when nothing changed.
     std::wstring SourceChangeNotice(const std::string& jobId) const;
+    std::vector<DispatchNote> DispatchNotes(const std::string& jobId) const;
+    // Why no frame of a started job renders.
+    WaitingInfo Waiting(const std::string& jobId) const;
+    std::map<std::string, WaitingInfo> WaitingJobs() const;
     // Folder that will receive the images of a library job.
     fs::path PlannedOutputDirectory(const RenderJob& job, const fs::path& parent = {}) const;
 

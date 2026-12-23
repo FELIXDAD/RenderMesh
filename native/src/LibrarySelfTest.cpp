@@ -92,6 +92,7 @@ public:
         std::wstring error = Start();
         if (error.empty()) error = RenderInPlace();
         if (error.empty()) error = RejectBadResults();
+        if (error.empty()) error = NeverBlockOtherJobs();
         if (error.empty()) error = StopOnChangedAsset();
         if (error.empty()) error = PauseWhileAway();
         if (error.empty()) error = DeleteOnlyOwnFiles();
@@ -156,7 +157,7 @@ private:
         return false;
     }
 
-    std::string Submit(const std::string& name, std::wstring& error) {
+    std::string Submit(const std::string& name, std::wstring& error, int firstFrame = 1) {
         PreflightReport report;
         if (!origin_->BeginLibraryPreparation(report.library, error)) return {};
         report.passed = true;
@@ -168,9 +169,9 @@ private:
         report.renderEngine = "CYCLES";
         report.outputFormat = "PNG";
         report.outputExtension = ".png";
-        report.frameStart = 1;
+        report.frameStart = firstFrame;
         report.frameEnd = 12;
-        for (int frame = 1; frame <= 12; ++frame)
+        for (int frame = firstFrame; frame <= 12; ++frame)
             report.primaryOutputs[frame] =
                 projects_ / L"render" / (L"img_" + std::to_wstring(frame) + L".png");
         OutputTarget target;
@@ -262,6 +263,56 @@ private:
             stored->preparedProject != job->preparedProject ||
             stored->frames.front().output != job->frames.front().output)
             return L"NAS 任务记录重新读取后路径不一致";
+        return {};
+    }
+
+    bool WaitForText(const std::string& id, const wchar_t* text, int seconds) const {
+        return WaitUntil([&] {
+            return origin_->Waiting(id).reason.find(text) != std::wstring::npos;
+        }, seconds);
+    }
+
+    bool Share(NodeApp& node, bool enabled, std::wstring& error) const {
+        Config config = node.GetConfig();
+        config.shareEnabled = enabled;
+        if (!node.UpdateConfig(std::move(config), error)) return false;
+        return WaitUntil([&] {
+            for (const auto& peer : origin_->Peers())
+                if (peer.nodeId == "library-worker") return peer.shareEnabled == enabled;
+            return false;
+        }, 20);
+    }
+
+    // A test frame 0, or a job without a usable computer, once stopped every
+    // job that was submitted later.
+    std::wstring NeverBlockOtherJobs() {
+        std::wstring error;
+        const std::string zero = Submit("frame zero", error, 0);
+        if (zero.empty() || !WaitStage(zero, JobStage::ReadyToConfigure, 15) ||
+            !origin_->ConfigureAndStartTest(zero, 0, 6, 1, 2, L"0,1,3", error) ||
+            !WaitStage(zero, JobStage::TestCompleted, 20))
+            return L"测试帧含第 0 帧的任务没有完成：" + error + Describe(zero);
+        const std::string first = Submit("waits", error), second = Submit("goes on", error);
+        if (first.empty() || second.empty() ||
+            !WaitStage(first, JobStage::ReadyToConfigure, 15) ||
+            !WaitStage(second, JobStage::ReadyToConfigure, 15))
+            return L"无法准备排队测试：" + error;
+        // The first job waits for the other computer; the second needs none.
+        if (!Share(*worker_, false, error) ||
+            !origin_->ConfigureAndStartTest(first, 1, 4, 1, 2, L"1,2", error) ||
+            !origin_->ConfigureAndStartTest(second, 1, 4, 1, 2, L"1", error) ||
+            !origin_->SetJobParticipants(second, {}, error))
+            return L"无法开始排队测试：" + error + Describe(second);
+        if (!WaitStage(second, JobStage::TestCompleted, 20))
+            return L"前一个任务在等待时，后面的任务也被堵住：" + Describe(second);
+        if (origin_->FindJob(first)->stage != JobStage::Testing ||
+            !WaitForText(first, L"共享", 5))
+            return L"没有说明任务为什么等待：" + origin_->Waiting(first).reason;
+        if (!Share(*worker_, true, error) || !WaitStage(first, JobStage::TestCompleted, 30))
+            return L"电脑恢复共享后任务没有继续：" + error + Describe(first);
+        if (!origin_->Waiting(first).reason.empty()) return L"完成的任务仍显示等待";
+        for (const auto& id : {zero, first, second})
+            if (!origin_->DeleteJob(id, error)) return error;
         return {};
     }
 

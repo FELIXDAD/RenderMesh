@@ -3994,12 +3994,20 @@ void RefreshLists() {
                                   manualStatus));
     } else if (gCurrentPage == 1) {
         const uint64_t revision = gApp->JobRevision();
-        if (revision == gLastJobRevision) {
+        // Why a job waits depends on the other computers, not on the job.
+        const auto waitingJobs = gApp->WaitingJobs();
+        std::wstring waitingText;
+        for (const auto& [id, info] : waitingJobs)
+            if (!info.ready) waitingText += Utf8ToWide(id) + info.reason + L"\n";
+        static std::wstring shownWaitingText;
+        const bool waitingChanged = waitingText != shownWaitingText;
+        if (revision == gLastJobRevision && !waitingChanged) {
             if (gDetailWindow) RefreshJobDetail();
             gLastRefresh = std::chrono::steady_clock::now();
             return;
         }
         gLastJobRevision = revision;
+        shownWaitingText = waitingText;
         const LibraryStatus library = gApp->LibraryState();
         auto values = gApp->Jobs();
         std::stable_sort(values.begin(), values.end(), [](const RenderJob& left,
@@ -4033,6 +4041,10 @@ void RefreshLists() {
                 (!library.Online() || job.libraryId != config.sharedLibraryId)) {
                 state = L"等待 NAS";
                 visual = ui::VisualState::Warning;
+            } else if (const auto waits = waitingJobs.find(job.id);
+                       waits != waitingJobs.end() && !waits->second.ready) {
+                state = L"等待电脑";
+                visual = ui::VisualState::Warning;
             }
             jobRows.push_back({
                 Utf8ToWide(job.id),
@@ -4052,7 +4064,20 @@ void RefreshLists() {
         }
         SyncTable(Item(ID_JOBS), gJobRows, std::move(jobRows));
         FitMainListColumns();
-        if (config.UsesLibrary() && !library.Online()) SetStatusText(library.message);
+        if (config.UsesLibrary() && !library.Online()) {
+            SetStatusText(library.message);
+        } else if (waitingChanged && !waitingText.empty()) {
+            // The selected job, or else the newest one that waits.
+            const auto selected = SelectedJob();
+            for (const auto& job : values) {
+                const auto waits = waitingJobs.find(job.id);
+                if (waits == waitingJobs.end() || waits->second.ready ||
+                    (selected && waitingJobs.contains(selected->id) && job.id != selected->id))
+                    continue;
+                SetStatusText(Utf8ToWide(job.name) + L" 在等待。" + waits->second.reason);
+                break;
+            }
+        }
     } else if (gCurrentPage == 2) {
         const auto records = gApp->Contributions();
         std::vector<ui::Row> contributionRows;

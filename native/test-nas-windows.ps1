@@ -8,6 +8,8 @@ param(
     [Parameter(Mandatory)][string]$Python,
     [Parameter(Mandatory)][string]$NasFolder,
     [Parameter(Mandatory)][string]$LocalFolder,
+    # A second Blender version; without it, "nas-versions" is not run.
+    [string]$OtherBlender = '',
     [string[]]$Only = @()
 )
 
@@ -26,6 +28,7 @@ $background = [ordered]@{
     'self-test' = @($dev, @('--self-test', '--no-dialog', '--report', (Join-Path $results 'self-test.report.txt')))
     'nas-main' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'main'))
     'nas-changed' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'changed'))
+    'nas-queue' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'queue'))
     # Three farms at once: the moment of an outage is a matter of chance.
     'nas-outage' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
     'nas-outage-2' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
@@ -44,6 +47,10 @@ $background = [ordered]@{
     'transfer-policy' = @($shell, (& $script 'test-large-project-transfer.ps1'))
     'update-apply' = @($shell, ((& $script 'test-update-apply.ps1') + @('-ExePath', $exe)))
     'update-package' = @($shell, ((& $script 'test-lan-update-package.ps1') + @('-ExePath', $exe)))
+}
+if ($OtherBlender) {
+    $background['nas-versions'] = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'versions', $OtherBlender))
+    $background['nas-versions-2'] = @($Python, @($nas, $dev, $OtherBlender, $NasFolder, $LocalFolder, 'versions', $Blender))
 }
 $desktop = [ordered]@{
     'single-instance' = @($shell, ((& $script 'test-single-instance.ps1') + @('-ExePath', $exe)))

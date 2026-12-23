@@ -1,11 +1,14 @@
 """End-to-end test of the company NAS mode with a real NAS and real Blender.
 
 Usage: python test-nas-library.py <RenderMesh-dev.exe> <blender.exe> <nas folder> <local folder>
-                                  [main|changed|outage]
+                                  [main|changed|outage|queue|versions] [<other blender.exe>]
 
 <nas folder> needs a mapped drive letter, for example Z:\\_RenderMesh_test. The
 test writes only to a new subfolder of it and to a new subfolder of <local
-folder>. Two isolated nodes run on this computer: one selects the library with
+folder>. "queue" checks that a job that cannot start never stops the next one; with
+--reproduce it expects the fault of 0.3.0-nas.1 and proves the documented way out.
+"versions" needs a second Blender version for the second node.
+Two isolated nodes run on this computer: one selects the library with
 the drive letter, the other one with \\\\server\\share. They use their own data
 folders, ports and matching ID. The three parts can run at the same time.
 """
@@ -20,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -152,7 +156,7 @@ class Node:
 
 
 class Farm:
-    def __init__(self, exe, blender, nas, local, part):
+    def __init__(self, exe, blender, nas, local, part, other_blender=None):
         name = f'{part}-{time.strftime("%H%M%S")}-{random.randrange(1000):03d}'
         self.nas, self.local = os.path.join(nas, name), os.path.join(local, name)
         self.library = os.path.join(self.nas, 'Library')
@@ -168,6 +172,7 @@ class Farm:
             raise SystemExit('FAILED: fixtures\n' + text[-3000:] +
                              result.stderr.decode('utf-8', 'replace')[-2000:])
         self.compositor = 'NAS_FIXTURE_COMPOSITOR yes' in text
+        self.blender = blender
         log('fixtures ready; compositor output: ' + str(self.compositor))
         ports = [free_port(), free_port()]
         shared = {'cluster_token': f'{random.getrandbits(128):032x}', 'invite_code': '735193',
@@ -177,7 +182,8 @@ class Farm:
             shared, node_id=f'nas-origin-{ports[0]}', node_name='NAS-ORIGIN', http_port=ports[0],
             manual_peer_endpoint=f'127.0.0.1:{ports[1]}'))
         self.worker = Node(exe, os.path.join(self.local, 'worker'), dict(
-            shared, node_id=f'nas-worker-{ports[1]}', node_name='NAS-WORKER', http_port=ports[1]))
+            shared, node_id=f'nas-worker-{ports[1]}', node_name='NAS-WORKER', http_port=ports[1],
+            blender_path=other_blender or blender))
         self.peak_temp, self.measuring = 0, True
         threading.Thread(target=self.measure, daemon=True).start()
 
@@ -233,6 +239,24 @@ class Farm:
                         '--test-frames', '1', *extra)
         job = self.wait(key, {'test_completed', 'test_failed'})
         check(job['stage'] == 'test_completed', 'the test frame is complete', job)
+
+    def variant(self, name, expression):
+        """Saves the project again after a change."""
+        source, target = (os.path.join(self.nas, 'shot', value) for value in ('shot.blend', name))
+        result = subprocess.run(
+            [self.blender, '--background', source, '--python-exit-code', '9', '--python-expr',
+             f'import bpy\nscene = bpy.context.scene\n{expression}\n'
+             f'bpy.ops.wm.save_as_mainfile(filepath={target!r}, copy=True)\nprint("VARIANT_OK")'],
+            capture_output=True, timeout=300)
+        if b'VARIANT_OK' not in result.stdout:
+            raise SystemExit('FAILED: variant ' + name + '\n' +
+                             result.stdout.decode('utf-8', 'replace')[-2000:])
+        return target
+
+    def add(self, project, name, frames, test):
+        key = self.origin.run('submit', project, '--name', name, '--wait')['job']['id']
+        self.origin.run('test', key, '--frames', frames, '--package', '2', '--test-frames', test)
+        return key
 
     def no_local_copies(self):
         for node in (self.origin, self.worker):
@@ -343,6 +367,87 @@ def part_changed(farm):
     log(f'complete frames before the change: {job["frames_completed"]} of 12')
 
 
+def part_queue(farm, reproduce=False):
+    zero = farm.variant('zero.blend', 'scene.frame_start = 0; scene.frame_end = 4')
+    first = farm.add(zero, 'frame zero', '0-4', '0,1,3')
+    second = farm.add(os.path.join(farm.nas, 'shot', 'shot.blend'), 'behind it', '1-4', '2')
+    if reproduce:
+        time.sleep(20)
+        jobs = [farm.job(key) for key in (first, second)]
+        check(all(job['stage'] == 'testing' and not job['frames_completed'] for job in jobs),
+              'the fault is reproduced: no frame of both jobs starts', jobs)
+        farm.origin.run('stop', first)
+        check(farm.wait(second, {'test_completed', 'test_failed'}, 90)['stage'] ==
+              'test_completed', 'way out: "stop" releases the jobs behind it')
+        farm.origin.run('workers', first, '--remove', 'NAS-WORKER')
+        farm.origin.run('resume', first)
+        job = farm.wait(first, {'test_completed', 'test_failed'}, 90)
+        check(job['stage'] == 'test_completed',
+              'way out: without the other computers, this computer renders frame 0', job)
+        farm.origin.run('workers', first, '--add', 'NAS-WORKER')
+        farm.origin.run('start', first)
+        job = farm.wait(first, {'completed', 'failed'})
+        check(job['stage'] == 'completed' and
+              'NAS-WORKER' in {frame['node'] for frame in job['frames']},
+              'the job completes with the other computer', job)
+        return
+    for key in (first, second):
+        job = farm.wait(key, {'test_completed', 'test_failed'}, 90)
+        check(job['stage'] == 'test_completed', f'{job["name"]}: the test frames are complete', job)
+    # The other computer stops sharing: the reason is visible, and a job that
+    # this computer may render alone goes on.
+    farm.worker.run('settings', 'set', '--share', 'off')
+    time.sleep(8)
+    third = farm.add(zero, 'waits', '0-4', '0,1')
+    fourth = farm.add(os.path.join(farm.nas, 'shot', 'shot.blend'), 'goes on', '1-4', '1')
+    farm.origin.run('workers', fourth, '--remove', 'NAS-WORKER')
+    job = farm.wait(fourth, {'test_completed', 'test_failed'}, 90)
+    check(job['stage'] == 'test_completed', 'a job behind a waiting job is rendered', job)
+    waiting = farm.job(third)
+    check(waiting['stage'] == 'testing' and '共享' in waiting['waiting'],
+          'the job tells why it waits', waiting['waiting'])
+    rows = farm.origin.run('workers', third)['workers']
+    check(rows[0]['dispatch'] == 'unavailable' and rows[0]['dispatch_detail'],
+          '"workers" tells the reason for each computer', rows)
+    farm.worker.run('settings', 'set', '--share', 'on')
+    job = farm.wait(third, {'test_completed', 'test_failed'}, 90)
+    check(job['stage'] == 'test_completed' and not job['waiting'],
+          'the job continues when the computer comes back', job)
+
+
+def part_versions(farm):
+    # The second node has another Blender version. The audio file exists only
+    # until the submission, as on a disk of the artist's computer.
+    sound = os.path.join(farm.local, 'track.wav')
+    with wave.open(sound, 'wb') as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(8000)
+        handle.writeframes(b'\0\0' * 8000)
+    project = farm.variant('sound.blend', f'item = bpy.data.sounds.load({sound!r})\n'
+                                          'item.use_fake_user = True')
+    key = farm.origin.run('submit', project, '--name', 'other version', '--wait')['job']['id']
+    os.remove(sound)
+    farm.origin.run('test', key, '--frames', '1-8', '--package', '2', '--test-frames', '1')
+    job = farm.wait(key, {'test_completed', 'test_failed'})
+    rows = farm.origin.run('workers', key)['workers']
+    check(job['stage'] == 'test_completed' and job['frames'][0]['node'] == 'NAS-WORKER',
+          'the computer with the other Blender version rendered the test frame', [job, rows])
+    text = farm.origin.run('log', key, '--frame', '1')['log']
+    line = next((row for row in text.splitlines() if 'renders a project of Blender' in row), '')
+    check(line, 'the log names both versions', text[:1500])
+    log(line)
+    farm.origin.run('start', key)
+    job = farm.wait(key, {'completed', 'failed'})
+    check(job['stage'] == 'completed', 'the job is complete', job)
+    log('rendered by: ' + ', '.join(sorted({frame['node'] for frame in job['frames']})))
+    for frame in job['frames']:
+        check_picture(frame['output'])
+    # A sound file that is missing already at the submission does not stop it.
+    key = farm.origin.run('submit', project, '--name', 'no sound', '--wait')['job']['id']
+    check(farm.job(key)['stage'] == 'ready', 'a missing sound file does not stop the submission')
+
+
 def part_outage(farm):
     key = farm.submit('outage')['id']
     farm.test(key, 12)
@@ -406,11 +511,16 @@ def library_goes_away(farm, key, frames, thorough):
 
 def main():
     exe, blender, nas, local = (os.path.abspath(value) for value in sys.argv[1:5])
-    part = sys.argv[5] if len(sys.argv) > 5 else 'main'
-    farm = Farm(exe, blender, nas, local, part)
+    extra = [value for value in sys.argv[5:] if value != '--reproduce']
+    part = extra[0] if extra else 'main'
+    farm = Farm(exe, blender, nas, local, part, extra[1] if len(extra) > 1 else None)
     try:
         farm.start()
-        {'main': part_main, 'changed': part_changed, 'outage': part_outage}[part](farm)
+        if part == 'queue':
+            part_queue(farm, '--reproduce' in sys.argv)
+        else:
+            {'main': part_main, 'changed': part_changed, 'outage': part_outage,
+             'versions': part_versions}[part](farm)
         print(f'NAS_LIBRARY_OK {part}', flush=True)
         done = True
     except BaseException:
