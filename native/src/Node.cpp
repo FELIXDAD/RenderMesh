@@ -3440,6 +3440,7 @@ struct NodeApp::Impl {
                     {"idle_ready", peer.idleReadyKnown ? json(peer.idleReady) : json()},
                     {"assigned", peer.assigned}, {"activity_job", peer.activity.jobName},
                     {"cpu_model", peer.cpuModel}, {"gpu_models", peer.gpuModels},
+                    {"library_id", peer.libraryId}, {"library_ready", peer.libraryReady},
                 });
             const fs::path renderer = BlenderRenderAdapter().LocateExecutable(config);
             reply(response, {

@@ -29,6 +29,14 @@ $verificationRoot = Join-Path $nativeRoot 'build\ui-regression'
 $dataDir = Join-Path $verificationRoot 'data'
 $reportPath = Join-Path $verificationRoot 'metrics.json'
 New-Item -ItemType Directory -Force -Path $verificationRoot | Out-Null
+# Private settings: no first-run question, and no contact with a RenderMesh
+# farm that is in use on this computer or network.
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+[IO.File]::WriteAllText(
+    (Join-Path $dataDir 'config.json'),
+    (@{ storage_mode = 'local'; discovery_port = (Get-Random -Minimum 40000 -Maximum 49000) } |
+        ConvertTo-Json),
+    [Text.UTF8Encoding]::new($false))
 
 $process = Start-Process -FilePath $exe -ArgumentList @(
     '--data-dir', $dataDir,

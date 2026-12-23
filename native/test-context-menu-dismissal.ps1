@@ -159,6 +159,14 @@ $job = [ordered]@{
     [Text.UTF8Encoding]::new($false))
 
 $port = Get-Random -Minimum 50000 -Maximum 59000
+# Private settings: no first-run question, and no contact with a RenderMesh
+# farm that is in use on this computer or network.
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+[IO.File]::WriteAllText(
+    (Join-Path $dataDir 'config.json'),
+    (@{ storage_mode = 'local'; discovery_port = (Get-Random -Minimum 40000 -Maximum 49000) } |
+        ConvertTo-Json),
+    [Text.UTF8Encoding]::new($false))
 $process = $null
 $mainWindow = [IntPtr]::Zero
 try {
@@ -166,7 +174,7 @@ try {
         '--data-dir', $dataDir,
         '--port', $port,
         '--page', '1',
-        '--no-update-check'
+        '--no-update-check', '--no-autostart-registration'
     ) -PassThru
     for ($attempt = 0; $attempt -lt 120 -and $mainWindow -eq [IntPtr]::Zero; ++$attempt) {
         Start-Sleep -Milliseconds 50

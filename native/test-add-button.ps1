@@ -117,16 +117,25 @@ if (-not $probeRoot.StartsWith($nativeRoot + [IO.Path]::DirectorySeparatorChar,
 }
 New-Item -ItemType Directory -Path $probeRoot | Out-Null
 $port = Get-Random -Minimum 50000 -Maximum 59000
+$dataDir = Join-Path $probeRoot 'data'
+# Private settings: no first-run question, and no contact with a RenderMesh
+# farm that is in use on this computer or network.
+New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+[IO.File]::WriteAllText(
+    (Join-Path $dataDir 'config.json'),
+    (@{ storage_mode = 'local'; discovery_port = (Get-Random -Minimum 40000 -Maximum 49000) } |
+        ConvertTo-Json),
+    [Text.UTF8Encoding]::new($false))
 $process = $null
 $mainWindow = [IntPtr]::Zero
 $dialog = [IntPtr]::Zero
 
 try {
     $process = Start-Process -FilePath $exe -ArgumentList @(
-        '--data-dir', (Join-Path $probeRoot 'data'),
+        '--data-dir', $dataDir,
         '--port', $port,
         '--page', '1',
-        '--no-update-check'
+        '--no-update-check', '--no-autostart-registration'
     ) -PassThru
 
     for ($attempt = 0; $attempt -lt 120 -and $mainWindow -eq [IntPtr]::Zero; ++$attempt) {

@@ -1,0 +1,80 @@
+# Runs the checks of a build on a Windows computer without installing it.
+# Every check uses its own data folder, ports and matching ID and leaves the
+# auto-start setting alone. Independent checks run side by side; the checks
+# that need the desktop follow one after the other.
+# Results: <LocalFolder>\results\summary.txt and one log for each check.
+param(
+    [Parameter(Mandatory)][string]$Blender,
+    [Parameter(Mandatory)][string]$Python,
+    [Parameter(Mandatory)][string]$NasFolder,
+    [Parameter(Mandatory)][string]$LocalFolder,
+    [string[]]$Only = @()
+)
+
+$ErrorActionPreference = 'Stop'
+$Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$native = $PSScriptRoot
+$exe = Join-Path $native 'build\Release\RenderMesh.exe'
+$dev = Join-Path $native 'build\Release\RenderMesh-dev.exe'
+$results = Join-Path $LocalFolder 'results'
+New-Item -ItemType Directory -Force -Path $results | Out-Null
+$shell = (Get-Process -Id $PID).Path
+$script = { param($file) @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $native $file)) }
+$nas = Join-Path $native 'test-nas-library.py'
+
+$background = [ordered]@{
+    'self-test' = @($dev, @('--self-test', '--no-dialog', '--report', (Join-Path $results 'self-test.report.txt')))
+    'nas-main' = @($Python, @($nas, $exe, $Blender, $NasFolder, $LocalFolder, 'main'))
+    'nas-changed' = @($Python, @($nas, $exe, $Blender, $NasFolder, $LocalFolder, 'changed'))
+    'nas-outage' = @($Python, @($nas, $exe, $Blender, $NasFolder, $LocalFolder, 'outage'))
+    'local-mode-cli' = @($Python, @((Join-Path $native 'test-cli-import.py'), $exe, $Blender))
+    'legacy-jobs' = @($Python, @((Join-Path $native 'test-legacy-job-import.py'), $exe))
+    'auto-pairing' = @($shell, ((& $script 'test-auto-pairing.ps1') + @('-ExePath', $exe, '-RunSeconds', '8')))
+    'peer-exchange' = @($shell, ((& $script 'test-peer-exchange.ps1') + @('-ExePath', $exe, '-RunSeconds', '7')))
+    'peer-state' = @($shell, ((& $script 'test-peer-state-refresh.ps1') + @('-ExePath', $exe)))
+    'discovery' = @($shell, ((& $script 'test-decentralized-discovery.ps1') + @('-ExePath', $exe)))
+    'idle-readiness' = @($shell, ((& $script 'test-peer-idle-readiness.ps1') + @('-ExePath', $exe)))
+    'transfer-policy' = @($shell, (& $script 'test-large-project-transfer.ps1'))
+    'update-package' = @($shell, ((& $script 'test-lan-update-package.ps1') + @('-ExePath', $exe)))
+}
+$desktop = [ordered]@{
+    'single-instance' = @($shell, ((& $script 'test-single-instance.ps1') + @('-ExePath', $exe)))
+    'ui-regression' = @($shell, ((& $script 'verify-ui.ps1') + @('-SkipBuild', '-Executable', $dev)))
+    'nas-setup-ui' = @($shell, ((& $script 'test-nas-setup-ui.ps1') + @(
+        '-DevExe', $dev, '-Blender', $Blender, '-NasFolder', $NasFolder, '-LocalFolder', $LocalFolder,
+        '-ScreenshotFolder', (Join-Path $results 'screenshots'))))
+}
+
+function Start-Check([string]$Name, $Command) {
+    $arguments = $Command[1] | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
+    $process = Start-Process -FilePath $Command[0] -ArgumentList $arguments -PassThru -NoNewWindow `
+        -RedirectStandardOutput (Join-Path $results "$Name.log") `
+        -RedirectStandardError (Join-Path $results "$Name.err.log")
+    [void]$process.Handle   # keeps the exit code readable
+    return [pscustomobject]@{ Name = $Name; Process = $process; Started = Get-Date }
+}
+
+$summary = @()
+function Complete-Check($Check, [int]$Minutes = 12) {
+    $left = [int](($Check.Started.AddMinutes($Minutes) - (Get-Date)).TotalMilliseconds)
+    $timedOut = -not $Check.Process.WaitForExit([Math]::Max(1, $left))
+    if ($timedOut) {
+        taskkill.exe /PID $Check.Process.Id /T /F | Out-Null
+        [void]$Check.Process.WaitForExit(10000)
+    }
+    $seconds = [int]($Check.Process.ExitTime - $Check.Started).TotalSeconds
+    $result = if ($timedOut) { 'TIMEOUT' } elseif ($Check.Process.ExitCode -eq 0) { 'PASS' }
+        else { "FAIL (exit $($Check.Process.ExitCode))" }
+    $line = '{0,-16} {1,-14} {2,4} s' -f $Check.Name, $result, $seconds
+    Write-Host $line
+    $script:summary += $line
+}
+
+$selected = { param($name) -not $Only -or $Only -contains $name }
+$running = @($background.Keys | Where-Object { & $selected $_ } |
+    ForEach-Object { Start-Check $_ $background[$_] })
+foreach ($check in $running) { Complete-Check $check }
+foreach ($name in @($desktop.Keys | Where-Object { & $selected $_ })) {
+    Complete-Check (Start-Check $name $desktop[$name])
+}
+$summary | Set-Content -LiteralPath (Join-Path $results 'summary.txt') -Encoding UTF8

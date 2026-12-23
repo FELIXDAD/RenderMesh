@@ -1,0 +1,398 @@
+"""End-to-end test of the company NAS mode with a real NAS and real Blender.
+
+Usage: python test-nas-library.py <RenderMesh.exe> <blender.exe> <nas folder> <local folder>
+                                  [main|changed|outage]
+
+<nas folder> needs a mapped drive letter, for example Z:\\_RenderMesh_test. The
+test writes only to a new subfolder of it and to a new subfolder of <local
+folder>. Two isolated nodes run on this computer: one selects the library with
+the drive letter, the other one with \\\\server\\share. They use their own data
+folders, ports and matching ID. The three parts can run at the same time.
+"""
+import ctypes
+import json
+import os
+import random
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+started = time.time()
+
+
+def log(text):
+    print(f'[{time.time() - started:6.1f}s] {text}', flush=True)
+
+
+def check(condition, text, details=None):
+    if not condition:
+        raise SystemExit(f'FAILED: {text}\n{json.dumps(details, ensure_ascii=False, default=str)}')
+    log('ok: ' + text)
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def network_form(path):
+    drive, rest = os.path.splitdrive(os.path.abspath(path))
+    if drive.startswith('\\\\'):
+        return drive + rest
+    buffer, size = ctypes.create_unicode_buffer(1024), ctypes.c_uint32(1024)
+    if ctypes.WinDLL('mpr').WNetGetConnectionW(drive, buffer, ctypes.byref(size)):
+        raise SystemExit(f'{drive} is not a mapped network drive')
+    return buffer.value.rstrip('\\') + rest
+
+
+def read_png(path):
+    """Pixels of an 8-bit RGB or RGBA image as rows of tuples."""
+    with open(path, 'rb') as handle:
+        data = handle.read()
+    position, chunks, header = 8, b'', None
+    while position < len(data):
+        size, kind = struct.unpack('>I4s', data[position:position + 8])
+        body = data[position + 8:position + 8 + size]
+        if kind == b'IHDR':
+            header = struct.unpack('>IIBBBBB', body)
+        elif kind == b'IDAT':
+            chunks += body
+        position += size + 12
+    width, height, depth, color = header[:4]
+    assert depth == 8 and color in (2, 6), header
+    channels = 3 if color == 2 else 4
+    raw, stride, previous, rows = zlib.decompress(chunks), width * channels, None, []
+    previous = bytearray(stride)
+    for row in range(height):
+        kind = raw[row * (stride + 1)]
+        line = bytearray(raw[row * (stride + 1) + 1:(row + 1) * (stride + 1)])
+        for index in range(stride):
+            left = line[index - channels] if index >= channels else 0
+            up = previous[index]
+            corner = previous[index - channels] if index >= channels else 0
+            if kind == 1:
+                line[index] = (line[index] + left) & 255
+            elif kind == 2:
+                line[index] = (line[index] + up) & 255
+            elif kind == 3:
+                line[index] = (line[index] + (left + up) // 2) & 255
+            elif kind == 4:
+                base = left + up - corner
+                a, b, c = abs(base - left), abs(base - up), abs(base - corner)
+                line[index] = (line[index] + (left if a <= b and a <= c
+                                              else up if b <= c else corner)) & 255
+        rows.append([tuple(line[i:i + 3]) for i in range(0, stride, channels)])
+        previous = line
+    return rows
+
+
+def check_picture(path):
+    rows = read_png(path)
+    expected = {(16, 16): (255, 0, 0), (48, 16): (0, 255, 0),
+                (16, 48): (0, 0, 255), (48, 48): (255, 255, 0)}
+    for (x, y), color in expected.items():
+        found = rows[y][x]
+        if any(abs(a - b) > 12 for a, b in zip(found, color)):
+            raise SystemExit(f'FAILED: wrong color in {path} at {x},{y}: {found}, expected {color}')
+
+
+def tree(path):
+    rows = {}
+    for current, _, names in os.walk(path):
+        for name in names:
+            full = os.path.join(current, name)
+            try:
+                rows[os.path.relpath(full, path).replace('\\', '/')] = os.path.getsize(full)
+            except OSError:
+                pass
+    return rows
+
+
+class Node:
+    def __init__(self, exe, data, config):
+        self.exe, self.data, self.process = exe, data, None
+        os.makedirs(data)
+        with open(os.path.join(data, 'config.json'), 'w', encoding='utf-8') as handle:
+            json.dump(config, handle)
+
+    def run(self, *args, expect=0, timeout=300):
+        result = subprocess.run([self.exe, *args, '--json', '--data-dir', self.data],
+                                capture_output=True, timeout=timeout)
+        text = result.stdout.decode('utf-8', 'replace').strip()
+        value = json.loads(text.splitlines()[-1]) if text else {}
+        if expect is not None and result.returncode != expect:
+            raise SystemExit(f'FAILED: {args}: exit {result.returncode}, expected {expect}: {value}')
+        return value
+
+    def start(self, temp):
+        environment = dict(os.environ, TEMP=temp, TMP=temp)
+        self.process = subprocess.Popen(
+            [self.exe, 'serve', '--data-dir', self.data], env=environment,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(100):
+            time.sleep(0.3)
+            if subprocess.run([self.exe, 'status', '--json', '--data-dir', self.data],
+                              capture_output=True, timeout=30).returncode == 0:
+                return
+        raise SystemExit('FAILED: a node did not start')
+
+    def stop(self):
+        if self.process:
+            self.process.terminate()
+            self.process.wait(timeout=60)
+            self.process = None
+
+
+class Farm:
+    def __init__(self, exe, blender, nas, local, part):
+        name = f'{part}-{time.strftime("%H%M%S")}-{random.randrange(1000):03d}'
+        self.nas, self.local = os.path.join(nas, name), os.path.join(local, name)
+        self.library = os.path.join(self.nas, 'Library')
+        self.temp = os.path.join(self.local, 'temp')
+        for folder in (self.library, self.temp):
+            os.makedirs(folder)
+        result = subprocess.run(
+            [blender, '--background', '--factory-startup', '--python-exit-code', '9', '--python',
+             os.path.join(HERE, 'tests', 'make_nas_fixtures.py'), '--', self.nas,
+             os.path.join(self.local, 'textures')], capture_output=True, timeout=300)
+        text = result.stdout.decode('utf-8', 'replace')
+        if 'NAS_FIXTURES_OK' not in text:
+            raise SystemExit('FAILED: fixtures\n' + text[-3000:] +
+                             result.stderr.decode('utf-8', 'replace')[-2000:])
+        self.compositor = 'NAS_FIXTURE_COMPOSITOR yes' in text
+        log('fixtures ready; compositor output: ' + str(self.compositor))
+        ports = [free_port(), free_port()]
+        shared = {'cluster_token': f'{random.getrandbits(128):032x}', 'invite_code': '735193',
+                  'pairing_pending': False, 'discovery_port': random.randrange(40000, 49000),
+                  'share_enabled': True, 'idle_after_seconds': 1, 'blender_path': blender}
+        self.origin = Node(exe, os.path.join(self.local, 'origin'), dict(
+            shared, node_id=f'nas-origin-{ports[0]}', node_name='NAS-ORIGIN', http_port=ports[0],
+            manual_peer_endpoint=f'127.0.0.1:{ports[1]}'))
+        self.worker = Node(exe, os.path.join(self.local, 'worker'), dict(
+            shared, node_id=f'nas-worker-{ports[1]}', node_name='NAS-WORKER', http_port=ports[1]))
+        self.peak_temp, self.measuring = 0, True
+        threading.Thread(target=self.measure, daemon=True).start()
+
+    def measure(self):
+        while self.measuring:
+            self.peak_temp = max(self.peak_temp, sum(tree(self.temp).values()))
+            time.sleep(0.2)
+
+    def start(self):
+        self.origin.start(self.temp)
+        self.worker.start(self.temp)
+        check(self.origin.run('storage')['storage_mode'] == 'local',
+              'settings of an earlier release start in local mode')
+        first = self.origin.run('storage', 'nas', self.library)
+        second = self.worker.run('storage', 'nas', network_form(self.library))
+        check(first['library']['id'] == second['library']['id'],
+              'drive letter and UNC path open the same library',
+              [first['library'], second['library']])
+        check(first['library']['path'].startswith('\\\\'), 'the drive letter is stored as UNC path',
+              first['library']['path'])
+        deadline = time.time() + 40
+        while True:
+            peers = self.origin.run('status')['peers']
+            if peers and peers[0]['library_ready'] and peers[0]['idle_ready']:
+                break
+            if time.time() > deadline:
+                raise SystemExit(f'FAILED: the second node is not ready: {peers}')
+            time.sleep(0.5)
+
+    def job(self, key):
+        return self.origin.run('job', key)['job']
+
+    def wait(self, key, stages, seconds=240):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            job = self.job(key)
+            if job['stage'] in stages:
+                return job
+            time.sleep(0.4)
+        raise SystemExit(f'FAILED: job did not reach {stages}: {json.dumps(self.job(key))}')
+
+    def submit(self, name):
+        result = self.origin.run('submit', os.path.join(self.nas, 'shot', 'shot.blend'),
+                                 '--name', name, '--wait')
+        job = result['job']
+        check(job['stage'] == 'ready' and job['storage'] == 'nas', f'job {name} is ready', result)
+        check([row['state'] for row in job['transfers']] == ['completed'],
+              'the second node can read the project from the NAS', job['transfers'])
+        return job
+
+    def test(self, key, frames, *extra):
+        self.origin.run('test', key, '--frames', f'1-{frames}', '--package', '2',
+                        '--test-frames', '1', *extra)
+        job = self.wait(key, {'test_completed', 'test_failed'})
+        check(job['stage'] == 'test_completed', 'the test frame is complete', job)
+
+    def no_local_copies(self):
+        for node in (self.origin, self.worker):
+            files = tree(node.data)
+            copies = [name for name in files if name.lower().endswith(
+                ('.blend', '.png', '.exr', '.rmp', '.rmbundle', '.jpg'))]
+            check(not copies, f'{os.path.basename(node.data)} keeps no project or image; '
+                  f'{len(files)} small files, {sum(files.values()) // 1024} KiB', copies)
+
+    def close(self):
+        self.measuring = False
+        for node in (self.origin, self.worker):
+            node.stop()
+
+
+def part_main(farm):
+    job = farm.submit('shot 010')
+    folder = os.path.join(farm.library, 'jobs', job['id'])
+    files = tree(folder)
+    log('job folder on the NAS: ' + json.dumps(files))
+    check({name for name in files if not name.endswith('.json') and not name.startswith('work/')}
+          == {'shot.blend'} | {name for name in files if name.startswith('assets/')},
+          'only the project copy is in the library', files)
+    check([name.split('/')[-1] for name in files if name.startswith('assets/')] == ['blue.png'],
+          'only the image of the local disk was copied to the NAS', files)
+    with open(os.path.join(folder, 'project.json'), encoding='utf-8') as handle:
+        manifest = json.load(handle)
+    references = [row['ref'] for row in manifest['assets']]
+    log('references: ' + json.dumps(references))
+    check(all(ref.startswith(('library://', 'share://')) for ref in references) and
+          sum(ref.endswith(('red.png', 'green.png', 'yellow.png')) for ref in references) == 3,
+          'images on the NAS are used in place', references)
+    farm.test(job['id'], 6)
+    # The artist saves a new version while the job runs.
+    original = os.path.join(farm.nas, 'shot', 'shot.blend')
+    shutil.copyfile(os.path.join(farm.nas, 'shot', 'later.blend'), original)
+    result = farm.origin.run('start', job['id'])
+    check(result.get('notice'), 'the changed original is reported', result)
+    job = farm.wait(job['id'], {'completed', 'failed'})
+    check(job['stage'] == 'completed', 'the job is complete', job)
+    for frame in job['frames']:
+        check_picture(frame['output'])
+    check(True, 'all images show the submitted version with every texture')
+    nodes = sorted({frame['node'] for frame in job['frames']})
+    log('rendered by: ' + ', '.join(nodes))
+    check('NAS-WORKER' in nodes, 'the second node rendered frames', nodes)
+    images = tree(job['output_directory'])
+    log('output folder: ' + json.dumps(images))
+    check(sum(name.endswith('.png') and '/' not in name for name in images) == 6 and
+          not any('.rendermesh-' in name for name in images), 'the output folder is complete', images)
+    if farm.compositor:
+        check(sum(name.startswith('aov/') for name in images) == 6,
+              'File Output images are in their own folder', images)
+    farm.no_local_copies()
+    log(f'largest size of the Blender temp folder: {farm.peak_temp / 1048576:.1f} MiB')
+    # A job with its own output location.
+    shutil.copyfile(os.path.join(farm.nas, 'shot', 'later.blend'), original)
+    renders = os.path.join(farm.nas, 'Renders')
+    os.makedirs(renders)
+    second = farm.submit('own output')
+    farm.test(second['id'], 2, '--output', renders)
+    second = farm.job(second['id'])
+    check(os.path.dirname(second['output_directory']).lower() == network_form(renders).lower() and
+          second['frames'][0]['output'].startswith(second['output_directory']),
+          'the job writes to its own output location', second['output_directory'])
+    refused = farm.origin.run('test', second['id'], '--output', farm.local, expect=1)
+    log('refused: ' + refused['error'])
+    # Deleting removes the project copy only.
+    farm.origin.run('delete', second['id'])
+    time.sleep(5)
+    check(not os.path.exists(os.path.join(farm.library, 'jobs', second['id'])),
+          'the deleted job is gone from the library')
+    check(os.path.isfile(second['frames'][0]['output']) and os.path.isfile(original) and
+          os.path.isdir(folder), 'images, original and other jobs stay')
+
+
+def part_changed(farm):
+    key = farm.submit('changed')['id']
+    farm.test(key, 12)
+    farm.origin.run('start', key)
+    deadline = time.time() + 120
+    while farm.job(key)['frames_completed'] < 2 and time.time() < deadline:
+        time.sleep(0.2)
+    texture = os.path.join(farm.nas, 'shot', 'tex', 'red.png')
+    shutil.copyfile(os.path.join(farm.nas, 'shared', 'green.png'), texture)
+    os.utime(texture)
+    log('red.png was replaced while the job runs')
+    job = farm.wait(key, {'failed', 'completed'})
+    errors = [frame['error'] for frame in job['frames'] if frame['error']]
+    check(job['stage'] == 'failed' and any('修改' in error for error in errors),
+          'the job stops and names the changed file', job)
+    log('message: ' + errors[0])
+    log(f'complete frames before the change: {job["frames_completed"]} of 12')
+
+
+def part_outage(farm):
+    key = farm.submit('outage')['id']
+    farm.test(key, 10)
+    farm.origin.run('start', key)
+    deadline = time.time() + 120
+    while farm.job(key)['frames_completed'] < 2 and time.time() < deadline:
+        time.sleep(0.2)
+    away = farm.library + '-away'
+    for attempt in range(200):
+        try:
+            os.rename(farm.library, away)
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        raise SystemExit('FAILED: the library folder could not be renamed')
+    log('the library folder is away')
+    try:
+        for _ in range(60):
+            state = farm.origin.run('storage')['library']
+            if state['state'] != 'online':
+                break
+            time.sleep(0.5)
+        check(state['state'] != 'online' and state['message'], 'the outage is reported', state)
+        log('message: ' + state['message'])
+        time.sleep(12)
+        job = farm.job(key)
+        check(job['stage'] == 'rendering' and job['frames_failed'] == 0,
+              f'the job waits; {job["frames_completed"]} of 10 frames are complete', job)
+        refused = farm.origin.run('submit', os.path.join(farm.nas, 'shot', 'shot.blend'), expect=1)
+        log('new submission: ' + refused['error'])
+        check(not os.path.exists(farm.library), 'nothing was written to the old place')
+        farm.no_local_copies()
+    finally:
+        os.rename(away, farm.library)
+    log('the library folder is back')
+    job = farm.wait(key, {'completed', 'failed'})
+    check(job['stage'] == 'completed', 'the job continues by itself and completes', job)
+    for frame in job['frames']:
+        check_picture(frame['output'])
+    farm.no_local_copies()
+
+
+def main():
+    exe, blender, nas, local = (os.path.abspath(value) for value in sys.argv[1:5])
+    part = sys.argv[5] if len(sys.argv) > 5 else 'main'
+    farm = Farm(exe, blender, nas, local, part)
+    try:
+        farm.start()
+        {'main': part_main, 'changed': part_changed, 'outage': part_outage}[part](farm)
+        print(f'NAS_LIBRARY_OK {part}', flush=True)
+        done = True
+    except BaseException:
+        done = False
+        raise
+    finally:
+        farm.close()
+        if done:
+            # Both folders were created by this run.
+            shutil.rmtree(farm.nas, ignore_errors=True)
+            shutil.rmtree(farm.local, ignore_errors=True)
+        else:
+            log(f'files kept for analysis: {farm.nas} and {farm.local}')
+
+
+if __name__ == '__main__':
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8')
+    main()
