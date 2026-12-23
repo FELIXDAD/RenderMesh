@@ -5104,6 +5104,14 @@ void DrawRenderSoftwareProfileDrawerItem(const DRAWITEMSTRUCT& item) {
     SelectObject(item.hDC, oldFont);
 }
 
+// The end of a long path, with the folder of the job, tells more than its start.
+void ShowEndOfField(HWND field) {
+    if (!field) return;
+    const int length = GetWindowTextLengthW(field);
+    SendMessageW(field, EM_SETSEL, static_cast<WPARAM>(length), length);
+    SendMessageW(field, EM_SCROLLCARET, 0, 0);
+}
+
 // Extra height of the settings window for the output folder of library jobs.
 constexpr int kConfigOutputHeight = 84;
 
@@ -5344,6 +5352,7 @@ LRESULT CALLBACK ConfigWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
             ApplyWorkflowTheme(window, nullptr);
             LoadRenderSoftwareProfileIntoWindow(window);
             LayoutConfigWindow(window);
+            ShowEndOfField(GetDlgItem(window, ID_CONFIG_OUTPUT));
             return 0;
         }
         case WM_SIZE:
@@ -5439,6 +5448,7 @@ LRESULT CALLBACK ConfigWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                 }
                 gConfigOutputParent = selected;
                 SetWindowTextW(GetDlgItem(window, ID_CONFIG_OUTPUT), planned.c_str());
+                ShowEndOfField(GetDlgItem(window, ID_CONFIG_OUTPUT));
                 return 0;
             }
             if (id == ID_CONFIG_PROFILE_SAVE) {
@@ -6901,10 +6911,10 @@ void ShowStorageSetup() {
     ShowInternalDialog(
         InternalDialogMode::StorageSetup, L"工程放在哪里？", L"",
         L"公司 NAS 模式（多人协作推荐）\n"
-        L"工程只在 NAS 上存一份，每台电脑直接从 NAS 打开渲染，成片也写到 NAS，"
-        L"不占用本机硬盘。公司里的每台电脑都要选择同一个文件夹。\n\n"
-        L"本地模式\n"
-        L"工程复制到每台参与渲染的电脑，成片写回提交工程的电脑。没有 NAS 时使用。\n\n"
+        L"工程和成片都放在 NAS 上，每台电脑直接从 NAS 打开渲染。\n"
+        L"不占用本机硬盘。公司里的每台电脑要选择同一个文件夹。\n\n"
+        L"本地模式（没有 NAS 时使用）\n"
+        L"工程复制到每台参与渲染的电脑，成片写回提交工程的电脑。\n\n"
         L"以后可以在“设置 → 工程存储”里更改。");
 }
 

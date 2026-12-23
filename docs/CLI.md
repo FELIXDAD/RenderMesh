@@ -26,7 +26,7 @@
 .\RenderMesh.exe version | Out-Host
 ```
 
-EXE 使用 Windows GUI 子系统。PowerShell 命令后要接 `| Out-Host`、`| ConvertFrom-Json`，或把结果赋给变量，PowerShell 才会等它结束。在 cmd.exe 中使用 `start /wait RenderMesh.exe <command>`。
+EXE 使用 Windows GUI 子系统。PowerShell 命令后要接 `| Out-Host` 或 `| ConvertFrom-Json`，PowerShell 才会等它结束并取得退出码；只写 `$x = .\RenderMesh.exe ...` 不会等待，也拿不到内容。在 cmd.exe 中使用 `start /wait RenderMesh.exe <command>`。
 
 `help`、`version`、`inspect` 和 `serve` 可以单独运行。其余命令把操作交给本机正在运行的 RenderMesh：桌面程序或 `serve`，两者用同一套接口。
 
@@ -535,7 +535,7 @@ NAS 断开时任务保持原来的状态，帧停在 `pending`，恢复后自动
 | `手动帧范围不能超出工程检测范围` | 在 Blender 里改帧范围，保存后重新提交 |
 | `所选位置在本机硬盘上，其他电脑读不到` | NAS 共享库和输出位置要选 NAS 上的文件夹 |
 | `Windows 还没有登录这台 NAS` | 在资源管理器里打开该共享并登录，勾选记住凭据；`serve` 要用同一个 Windows 账号运行 |
-| `素材在提交后被修改` | 有人改了 NAS 上的素材，任务停下以免前后帧不一致。放回原文件后 `retry`，或重新提交 |
+| `素材在提交后被修改` | 有人改了 NAS 上的素材，任务停下以免前后帧不一致。放回原文件（保留原来的修改时间）后 `retry`，或重新提交 |
 | `Blender 版本不一致` | 给那台电脑装上相同主、次版本的 Blender，或用 `workers --remove` 移出 |
 | `本机正在渲染`（更新时） | 等当前任务包完成，或先 `stop` 任务 |
 

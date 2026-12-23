@@ -7396,6 +7396,7 @@ struct NodeApp::Impl {
         if (!RemoveTree(item.artifactDir))
             LogWarning("library work folder is removed with its job later; package=" +
                        item.packageId);
+        RemoveStrayLibraryFolders(library, item.artifactDir.parent_path());
         std::error_code ignored;
         fs::remove_all(item.remote ? item.temporaryTaskDir : item.outputDir, ignored);
         if (deliveredFrames.size() == item.frames.size())
@@ -7452,8 +7453,11 @@ struct NodeApp::Impl {
         const size_t unreadable = blenderError.find(L"RENDERMESH_UNREADABLE ");
         if (unreadable != std::wstring::npos) {
             outcome = LibraryOutcome::NoAccess;
-            message = L"本机读不到工程需要的素材，已停止以免渲染出缺贴图的画面：\n" +
-                blenderError.substr(unreadable + 22);
+            std::wstring files = blenderError.substr(unreadable + 22);
+            while (!files.empty() && std::iswspace(files.back())) files.pop_back();
+            for (size_t at = 0; (at = files.find(L'\n', at)) != std::wstring::npos;)
+                files.replace(at, 1, L"；");
+            message = L"本机读不到工程需要的素材，已停止以免渲染出缺贴图的画面：" + files;
             return;
         }
         transient = LooksLikeFileProblem(blenderError);

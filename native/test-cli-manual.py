@@ -213,7 +213,8 @@ $ErrorActionPreference = 'Stop'
 $exe = '%s'; $nas = '%s'; $log = '%s'
 function Invoke-RenderMesh {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $text = & $exe @args
+    # PowerShell waits for a windowed program only when its output is piped.
+    $text = & $exe @args | ForEach-Object { $_ }
     $code = $LASTEXITCODE
     $entry = @{ arguments = ($args -join ' '); exit = $code; seconds = [int]$watch.Elapsed.TotalSeconds }
     [IO.File]::AppendAllText($log, ($entry | ConvertTo-Json -Compress) + "`n")

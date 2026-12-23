@@ -295,7 +295,8 @@ private:
         if (!WaitStage(id, JobStage::Failed, 30))
             return L"素材被修改后任务没有停止：" + Describe(id);
         size_t explained = 0;
-        for (const auto& frame : origin_->FindJob(id)->frames)
+        const auto stopped = origin_->FindJob(id);
+        for (const auto& frame : stopped->frames)
             explained += frame.error.find(WideToUtf8(L"被修改")) != std::string::npos;
         if (!explained) return L"没有说明素材被修改：" + Describe(id);
         WriteFileText(projects_ / L"tex" / L"wood.png", "TEXTURE-V1");

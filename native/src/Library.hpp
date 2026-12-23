@@ -195,6 +195,12 @@ bool RetireLibraryJob(const SharedLibrary& library, const std::string& jobId,
 void SweepLibrary(const SharedLibrary& library, const std::string& nodeId,
                   bool includePreflight);
 
+// Blender creates missing folders when it saves an image. When somebody moves
+// the library during a render, that would leave an empty copy of its folders in
+// the old place and keep the library from moving back. Removes such folders;
+// anything that is not empty stays.
+void RemoveStrayLibraryFolders(const SharedLibrary& library, const fs::path& below);
+
 // Moves a folder; waits for virus scanners that still hold a new file.
 bool MoveFolder(const fs::path& from, const fs::path& to, DWORD& error);
 

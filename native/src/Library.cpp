@@ -689,8 +689,8 @@ AssetVerdict VerifyLibraryAssets(const SharedLibrary& library,
         if (read) {
             if (asset.stamp.Matches(current)) continue;
             return {AssetState::Changed,
-                    L"素材在提交后被修改，已停止渲染以免前后帧不一致：" + path.wstring() +
-                        L"\n请确认素材后重新提交工程。"};
+                    L"素材在提交后被修改，已停止渲染以免前后帧不一致。"
+                    L"请放回原文件后重试，或重新提交工程：" + path.wstring()};
         }
         const bool commonLocation = asset.reference.starts_with("library://") ||
             asset.reference.starts_with("share://");
@@ -703,8 +703,8 @@ AssetVerdict VerifyLibraryAssets(const SharedLibrary& library,
                         DescribeNetworkError(code)};
         if (IsMissing(code) && ProbeLibrary(library).Online())
             return {AssetState::Changed,
-                    L"素材在提交后被删除或移动：" + path.wstring() +
-                        L"\n请放回原位，或修正后重新提交工程。"};
+                    L"素材在提交后被删除或移动。请放回原位后重试，或重新提交工程：" +
+                        path.wstring()};
         return {AssetState::Unavailable, L"NAS 暂时不可用：" + DescribeNetworkError(code)};
     }
     return {};
@@ -737,6 +737,16 @@ bool RemoveTree(const fs::path& path) {
         }
     }
     return (RemoveDirectoryW(target.c_str()) || IsMissing(GetLastError())) && ok;
+}
+
+void RemoveStrayLibraryFolders(const SharedLibrary& library, const fs::path& below) {
+    std::string id;
+    if (!IsMissing(ReadMarker(library.root, id)) || !PathIsInside(library.root, below)) return;
+    for (fs::path folder = below; ; folder = folder.parent_path()) {
+        // Fails for a folder with content and ends the cleanup there.
+        if (!RemoveDirectoryW(folder.c_str()) && !IsMissing(GetLastError())) return;
+        if (!PathIsInside(library.root, folder.parent_path())) return;
+    }
 }
 
 bool MoveFolder(const fs::path& from, const fs::path& to, DWORD& error) {

@@ -754,7 +754,8 @@ ended_at = {}
 error = ''
 primary_dir = os.path.join(output_dir, 'primary')
 compositor_root = os.path.join(output_dir, 'compositor')
-os.makedirs(primary_dir, exist_ok=True)
+if not options:
+    os.makedirs(primary_dir, exist_ok=True)
 kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
 kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
 kernel32.CreateMutexW.restype = ctypes.c_void_p
@@ -775,6 +776,11 @@ def file_is_readable(path):
     if '<UDIM>' in path:
         return bool(glob.glob(glob.escape(path).replace('<UDIM>', '*')))
     return os.path.exists(path)
+
+def require_library():
+    # Never build a new folder tree where the library used to be.
+    if options and not os.path.isdir(output_dir):
+        raise OSError('No such file or directory: the NAS library is away: ' + output_dir)
 
 def check_nas_project():
     version = f'{bpy.app.version[0]}.{bpy.app.version[1]}'
@@ -895,6 +901,8 @@ def persist():
 active_frame = None
 try:
     if options:
+        require_library()
+        os.makedirs(primary_dir, exist_ok=True)
         check_nas_project()
     if scene.render.engine == 'CYCLES' and getattr(scene.cycles, 'device', 'CPU') == 'GPU':
         print('RenderMesh Cycles GPU: ' + ', '.join(enable_cycles_gpu()))
@@ -909,12 +917,14 @@ try:
         persist()
         print(f'RENDERMESH_FRAME_BEGIN {active_frame}', flush=True)
         scene.frame_set(int(frame))
+        require_library()
         before = file_state(primary_dir)
         before.update(file_state(compositor_root))
         scene.render.filepath = os.path.join(primary_dir, f'frame_{int(frame):06d}')
         result = bpy.ops.render.render(write_still=True)
         if 'FINISHED' not in result:
             raise RuntimeError(f'Render frame {frame} returned {result}')
+        require_library()
         after = file_state(primary_dir)
         after.update(file_state(compositor_root))
         changed = sorted(path for path, state in after.items() if before.get(path) != state)
