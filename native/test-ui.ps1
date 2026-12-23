@@ -1,10 +1,10 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
 $nativeRoot = $PSScriptRoot
 $repoRoot = Split-Path -Parent $nativeRoot
-$winMainSource = Get-Content -LiteralPath (Join-Path $nativeRoot 'src\WinMain.cpp') -Raw
+$winMainSource = Get-Content -LiteralPath (Join-Path $nativeRoot 'src\WinMain.cpp') -Raw -Encoding UTF8
 if ($winMainSource -match 'TaskDialogIndirect|MB_YESNOCANCEL' -or
     $winMainSource -notmatch 'InternalDialogMode::CloseBehavior' -or
     $winMainSource -notmatch 'L"直接退出"' -or

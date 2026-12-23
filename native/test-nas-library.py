@@ -1,6 +1,6 @@
 """End-to-end test of the company NAS mode with a real NAS and real Blender.
 
-Usage: python test-nas-library.py <RenderMesh.exe> <blender.exe> <nas folder> <local folder>
+Usage: python test-nas-library.py <RenderMesh-dev.exe> <blender.exe> <nas folder> <local folder>
                                   [main|changed|outage]
 
 <nas folder> needs a mapped drive letter, for example Z:\\_RenderMesh_test. The
@@ -132,7 +132,8 @@ class Node:
         return value
 
     def start(self, temp):
-        environment = dict(os.environ, TEMP=temp, TMP=temp)
+        # Developer builds then ignore the mouse and keyboard of this computer.
+        environment = dict(os.environ, TEMP=temp, TMP=temp, RENDERMESH_TEST_IDLE='1')
         self.process = subprocess.Popen(
             [self.exe, 'serve', '--data-dir', self.data], env=environment,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

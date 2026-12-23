@@ -81,12 +81,12 @@ python .\native\test-cli-import.py .\native\build\Release\RenderMesh.exe "C:\Pro
 公司 NAS 模式需要真实的网络共享。下面的脚本只在给定的 NAS 文件夹里新建自己的子文件夹，完成后删除：
 
 ```powershell
-python .\native\test-nas-library.py .\native\build\Release\RenderMesh.exe "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" Z:\_RenderMesh_test D:\RenderMeshTest main
+python .\native\test-nas-library.py .\native\build\Release\RenderMesh-dev.exe "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" Z:\_RenderMesh_test D:\RenderMeshTest main
 ```
 
 最后一个参数为 `main`、`changed`（素材被修改）或 `outage`（NAS 断开），三项可以同时运行。`native/test-nas-windows.ps1` 一次运行全部检查。
 
-`native/test-cli-manual.py` 按顺序执行 [CLI 指南](CLI.md) 里的每段示例，并核对手册与 `help` 是否一致。它需要两个数字版本号的构建来真正安装一次局域网更新，用 `native/build-mac.sh --test-version 0.3.901 --output-dir native/build/test-901` 生成。`docs/CLI.md` 作为资源编进 EXE，`-help` 直接显示它，所以改手册后要重新编译。修改命令行时要同时更新手册和 `Cli.cpp` 的帮助文本。
+`native/test-cli-manual.py` 按顺序执行 [CLI 指南](CLI.md) 里的每段示例，并核对手册与 `help` 是否一致。它需要两个数字版本号的构建来真正安装一次局域网更新，用 `native/build-mac.sh --dev-tools --test-version 0.3.901 --output-dir native/build/test-901` 生成。这些测试使用开发版，因为只有开发版支持环境变量 `RENDERMESH_TEST_IDLE`：设置后把电脑当作空闲，有人在用电脑时也能测试。`docs/CLI.md` 作为资源编进 EXE，`-help` 直接显示它，所以改手册后要重新编译。修改命令行时要同时更新手册和 `Cli.cpp` 的帮助文本。
 
 ### 在 macOS 上编译
 

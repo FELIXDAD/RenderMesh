@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('Release','Debug')]
     [string]$Configuration = 'Release',
@@ -53,7 +53,7 @@ if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
     throw 'RenderMesh did not produce the UI regression report.'
 }
 
-$metrics = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+$metrics = Get-Content -LiteralPath $reportPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $checks = [ordered]@{
     jobs_visible_rows = $metrics.jobs_visible_rows -ge 12
     local_ready_shows_available = [bool]$metrics.local_ready_shows_available
@@ -315,7 +315,7 @@ if ($legacyControls) {
     throw 'A legacy default button or header theme was reintroduced into the native UI.'
 }
 
-$winMainSource = Get-Content -LiteralPath (Join-Path $nativeRoot 'src\WinMain.cpp') -Raw
+$winMainSource = Get-Content -LiteralPath (Join-Path $nativeRoot 'src\WinMain.cpp') -Raw -Encoding UTF8
 $deleteCommand = [regex]::Match(
     $winMainSource,
     'case ID_JOB_DELETE:\s*\{(?<body>[\s\S]*?)\n\s*break;',

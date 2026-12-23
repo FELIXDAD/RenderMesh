@@ -932,6 +932,13 @@ fs::path DefaultDataDirectory() {
 }
 
 double IdleSeconds() {
+#ifdef RM_DEV_TOOLS
+    // Tests on a computer that somebody uses: report it as idle. Only builds
+    // with developer tools read this variable.
+    static const bool testIdle =
+        GetEnvironmentVariableW(L"RENDERMESH_TEST_IDLE", nullptr, 0) > 0;
+    if (testIdle) return 3600;
+#endif
     LASTINPUTINFO info{};
     info.cbSize = sizeof(info);
     if (!GetLastInputInfo(&info)) return 0;

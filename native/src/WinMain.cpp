@@ -6018,10 +6018,12 @@ void DrawOwnerButton(const DRAWITEMSTRUCT& item) {
          gInternalDialogMode == InternalDialogMode::CloseBehavior) ||
         (id == ID_INTERNAL_CONFIRM &&
          gInternalDialogMode != InternalDialogMode::Notice &&
+         gInternalDialogMode != InternalDialogMode::StorageSetup &&
          gInternalDialogMode != InternalDialogMode::UpdateAvailable &&
          gInternalDialogMode != InternalDialogMode::CloseBehavior);
     if (id == ID_INTERNAL_CONFIRM &&
-        (gInternalDialogMode == InternalDialogMode::UpdateAvailable ||
+        (gInternalDialogMode == InternalDialogMode::StorageSetup ||
+         gInternalDialogMode == InternalDialogMode::UpdateAvailable ||
          gInternalDialogMode == InternalDialogMode::CloseBehavior))
         primary = true;
     int navPage = id == ID_NAV_DASHBOARD ? 0 : id == ID_NAV_TASKS ? 1
@@ -11365,7 +11367,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             EVENT_MODIFY_STATE, FALSE, updateHealthEventName.c_str());
         const BOOL healthy = healthEvent ? SetEvent(healthEvent) : FALSE;
         if (healthEvent) CloseHandle(healthEvent);
-        if (healthy) LogInfo("updated instance acknowledged node service readiness");
+        if (healthy) LogInfo("updated instance acknowledged UI and node service readiness");
         else LogError("updated instance could not acknowledge service readiness");
         return healthy != FALSE;
     };

@@ -2,7 +2,7 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src\Node.cpp') -Raw
+$source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src\Node.cpp') -Raw -Encoding UTF8
 
 function Get-Function([string]$pattern) {
     [regex]::Match($source, $pattern, [Text.RegularExpressions.RegexOptions]::CultureInvariant)

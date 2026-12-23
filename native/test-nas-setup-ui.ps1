@@ -33,6 +33,7 @@ namespace RenderMeshNasUi {
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr w, StringBuilder l);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
         public static IntPtr Find(int process, string className) {
             IntPtr found = IntPtr.Zero;
@@ -56,6 +57,8 @@ namespace RenderMeshNasUi {
 '@
 }
 $native = [RenderMeshNasUi.Native]
+# Without this, Windows reports smaller window sizes on a scaled display.
+[void]$native::SetProcessDPIAware()
 
 function Save-Window([IntPtr]$Window, [string]$Name) {
     $rect = New-Object RenderMeshNasUi.Native+Rect
@@ -124,7 +127,7 @@ $config = @{
 }
 [IO.File]::WriteAllText((Join-Path $data 'config.json'), ($config | ConvertTo-Json),
     [Text.UTF8Encoding]::new($false))
-$readMode = { (Get-Content -Raw (Join-Path $data 'config.json') | ConvertFrom-Json).storage_mode }
+$readMode = { (Get-Content -Raw -Encoding UTF8 (Join-Path $data 'config.json') | ConvertFrom-Json).storage_mode }
 
 $gui = $null
 try {

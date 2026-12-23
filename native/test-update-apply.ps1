@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $winMainSource = Get-Content -LiteralPath (
-    Join-Path $PSScriptRoot 'src\WinMain.cpp') -Raw
+    Join-Path $PSScriptRoot 'src\WinMain.cpp') -Raw -Encoding UTF8
 if ($winMainSource -notmatch
         'CopyFileW\(staged\.c_str\(\), helper\.c_str\(\), FALSE\)' -or
     $winMainSource -notmatch

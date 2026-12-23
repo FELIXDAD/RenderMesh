@@ -24,12 +24,12 @@ $nas = Join-Path $native 'test-nas-library.py'
 
 $background = [ordered]@{
     'self-test' = @($dev, @('--self-test', '--no-dialog', '--report', (Join-Path $results 'self-test.report.txt')))
-    'nas-main' = @($Python, @($nas, $exe, $Blender, $NasFolder, $LocalFolder, 'main'))
-    'nas-changed' = @($Python, @($nas, $exe, $Blender, $NasFolder, $LocalFolder, 'changed'))
-    'nas-outage' = @($Python, @($nas, $exe, $Blender, $NasFolder, $LocalFolder, 'outage'))
+    'nas-main' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'main'))
+    'nas-changed' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'changed'))
+    'nas-outage' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
     'cli-manual' = @($Python, @((Join-Path $native 'test-cli-manual.py'),
-        (Join-Path $native 'build\test-901\RenderMesh.exe'),
-        (Join-Path $native 'build\test-902\RenderMesh.exe'), $Blender, $NasFolder, $LocalFolder))
+        (Join-Path $native 'build\test-901\RenderMesh-dev.exe'),
+        (Join-Path $native 'build\test-902\RenderMesh-dev.exe'), $Blender, $NasFolder, $LocalFolder))
     'local-mode-cli' = @($Python, @((Join-Path $native 'test-cli-import.py'), $exe, $Blender))
     'legacy-jobs' = @($Python, @((Join-Path $native 'test-legacy-job-import.py'), $exe))
     'auto-pairing' = @($shell, ((& $script 'test-auto-pairing.ps1') + @('-ExePath', $exe, '-RunSeconds', '8')))
@@ -38,6 +38,7 @@ $background = [ordered]@{
     'discovery' = @($shell, ((& $script 'test-decentralized-discovery.ps1') + @('-ExePath', $exe)))
     'idle-readiness' = @($shell, ((& $script 'test-peer-idle-readiness.ps1') + @('-ExePath', $exe)))
     'transfer-policy' = @($shell, (& $script 'test-large-project-transfer.ps1'))
+    'update-apply' = @($shell, ((& $script 'test-update-apply.ps1') + @('-ExePath', $exe)))
     'update-package' = @($shell, ((& $script 'test-lan-update-package.ps1') + @('-ExePath', $exe)))
 }
 $desktop = [ordered]@{

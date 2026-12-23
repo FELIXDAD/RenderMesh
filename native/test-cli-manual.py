@@ -3,7 +3,8 @@
 Usage: python test-cli-manual.py <older RenderMesh.exe> <newer RenderMesh.exe> <blender.exe>
                                  <nas folder> <local folder>
 
-The two programs are builds with numeric versions (build-mac.sh --test-version),
+The two programs are developer builds with numeric versions (build-mac.sh
+--dev-tools --test-version),
 so that the example of the LAN update really installs a new version. The older
 program is the computer of the manual; the newer one runs as RENDER-02. Both use
 new data folders, private ports and copies of the program. The auto-start entry
@@ -142,6 +143,8 @@ def check_embedded_manual(exe, manual, environment):
 
 def main():
     older, newer, blender, nas_root, local_root = (os.path.abspath(v) for v in sys.argv[1:6])
+    # Developer builds then ignore the mouse and keyboard of this computer.
+    os.environ['RENDERMESH_TEST_IDLE'] = '1'
     name = f'manual-{time.strftime("%H%M%S")}-{random.randrange(1000):03d}'
     nas, local = network_form(os.path.join(nas_root, name)), os.path.join(local_root, name)
     projects = os.path.join(nas, 'Projects')

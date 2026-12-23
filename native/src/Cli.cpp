@@ -110,6 +110,7 @@ THE COMPLETE MANUAL (Chinese)
       common errors.
   RenderMesh.exe <command> -help
       Show the manual of one command, for example "RenderMesh.exe submit -help".
+  The options --help, -h, /help and /? operate as -help.
 
 COMMANDS
   help [<command>]    Show this help, or the help for one command.

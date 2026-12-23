@@ -314,8 +314,13 @@ def gather():
         # Blender's own path inventory also covers references that are not
         # datablocks (for example modifier caches). Runtime files of this
         # Blender version (Essentials assets) are not project files.
-        for stored in bpy.utils.blend_paths(absolute=False, packed=True, local=False):
-            path = resolve(stored)
+        # A relative path of a linked file starts at that file, not at this
+        # project. Only Blender knows the owner here, so ask for both forms.
+        inventory = bpy.utils.blend_paths(absolute=False, packed=True, local=False)
+        absolute = bpy.utils.blend_paths(absolute=True, packed=True, local=False)
+        if len(absolute) != len(inventory):
+            absolute = [resolve(stored) for stored in inventory]
+        for stored, path in zip(inventory, absolute):
             key = path_key(path)
             if key in known or is_runtime_resource(path):
                 continue

@@ -824,6 +824,18 @@ std::string PeerDirectoryProof(
         "peer-directory-v1|" + nodeId + "|" + challenge + "|" + peers.dump());
 }
 
+#ifdef RM_DEV_TOOLS
+// The self-test checks the update also for a build that takes no updates.
+const char* gUpdateBaseVersionForSelfTest = nullptr;
+#endif
+
+std::string UpdateBaseVersion() {
+#ifdef RM_DEV_TOOLS
+    if (gUpdateBaseVersionForSelfTest) return gUpdateBaseVersionForSelfTest;
+#endif
+    return kRenderMeshAppVersion;
+}
+
 // Company NAS mode is announced in extra fields with their own proof. The
 // protocol number stays the same: releases without library support ignore the
 // fields, and their discovery signature does not cover unknown ones.
@@ -9892,8 +9904,7 @@ std::optional<UpdateOffer> NodeApp::CheckForLanUpdate(
             error = L"更新检查已取消";
             return std::nullopt;
         }
-        if (!peer.trusted || !IsNewerAppVersion(
-                peer.appVersion, kRenderMeshAppVersion))
+        if (!peer.trusted || !IsNewerAppVersion(peer.appVersion, UpdateBaseVersion()))
             continue;
         std::string verifyError;
         if (!impl_->VerifyRemotePeer(peer, config, verifyError, false)) {
@@ -9929,7 +9940,7 @@ std::optional<UpdateOffer> NodeApp::CheckForLanUpdate(
         const std::string sha256 = manifest["sha256"].get<std::string>();
         const std::string signature = manifest["signature"].get<std::string>();
         const bool valid = version == peer.appVersion &&
-            IsNewerAppVersion(version, kRenderMeshAppVersion) &&
+            IsNewerAppVersion(version, UpdateBaseVersion()) &&
             size > 0 && size <= kMaxUpdateBytes && SafeSha256(sha256) &&
             ConstantTimeEqual(signature,
                 UpdateManifestSignature(config, version, size, sha256));
@@ -9951,7 +9962,7 @@ bool NodeApp::DownloadLanUpdate(
     if (!SafeId(offer.nodeId) || offer.address.empty() || offer.httpPort < 1024 ||
         offer.httpPort > 65535 || offer.sizeBytes == 0 ||
         offer.sizeBytes > kMaxUpdateBytes || !SafeSha256(offer.sha256) ||
-        !IsNewerAppVersion(offer.version, kRenderMeshAppVersion)) {
+        !IsNewerAppVersion(offer.version, UpdateBaseVersion())) {
         error = L"更新信息无效";
         return false;
     }
@@ -10111,7 +10122,9 @@ bool RunSelfTest(std::wstring& report) {
             !IsNewerAppVersion("0.3", "0.2.99") ||
             IsNewerAppVersion("0.2.29", "0.2.29") ||
             IsNewerAppVersion("0.2.28", "0.2.29") ||
-            IsNewerAppVersion("0.2.beta", "0.2.28")) {
+            IsNewerAppVersion("0.2.beta", "0.2.28") ||
+            IsNewerAppVersion("0.3.1", "0.3.0-nas.1") ||
+            IsNewerAppVersion("0.3.0-nas.1", "0.3.0")) {
             report = L"LAN update version ordering self-test failed";
             return false;
         }
@@ -10625,6 +10638,7 @@ bool RunSelfTest(std::wstring& report) {
         updatePeer.trusted = true;
         updaterClient.InjectPeerForTest(updatePeer);
         std::wstring updateError;
+        gUpdateBaseVersionForSelfTest = "0.3.0";
         auto updateOffer = updatePort > 0
             ? updaterClient.CheckForLanUpdate(updateError) : std::nullopt;
         // A multi-homed node can advertise another valid route between the
@@ -10651,6 +10665,7 @@ bool RunSelfTest(std::wstring& report) {
         std::wstring cancelledUpdateError;
         const auto cancelledOffer = updaterClient.CheckForLanUpdate(
             cancelledUpdateError, &cancelledUpdateCheck);
+        gUpdateBaseVersionForSelfTest = nullptr;
         updateServer.stop();
         if (updateThread.joinable()) updateThread.join();
         if (!runningPackageReadable || !updateOffer ||
