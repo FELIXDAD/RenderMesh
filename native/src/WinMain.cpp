@@ -1320,6 +1320,16 @@ LRESULT CALLBACK ButtonSubclassProc(HWND window, UINT message, WPARAM wParam,
         if (checked != wasChecked) InvalidateRect(window, nullptr, FALSE);
         return 0;
     }
+    // Accessibility and automation tools press a button with BM_CLICK. Windows
+    // then still reads the button after the command closed its window, and the
+    // program crashed. A mouse click does not have this problem.
+    if (message == BM_CLICK && controlId != ID_INTERNAL_REMEMBER) {
+        if (IsWindowEnabled(window))
+            SendMessageW(GetParent(window), WM_COMMAND,
+                         MAKEWPARAM(controlId, BN_CLICKED),
+                         reinterpret_cast<LPARAM>(window));
+        return 0;
+    }
     if (message == WM_PAINT && controlId == ID_INTERNAL_REMEMBER) {
         PaintRememberCheckbox(window);
         return 0;
