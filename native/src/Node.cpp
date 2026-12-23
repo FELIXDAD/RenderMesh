@@ -9511,7 +9511,11 @@ bool NodeApp::ConfigureAndStartTest(
     std::vector<int> tests;
     if (!ParseFrameSelection(testFrameExpression, allowed, tests, error)) return false;
     fs::path outputDirectory;
-    if (const auto draft = FindJob(jobId); draft && draft->Library()) {
+    if (const auto draft = FindJob(jobId);
+        draft && !draft->Library() && !outputParent.empty()) {
+        error = L"本地模式的任务写到工程自己设置的输出位置，不能另外指定";
+        return false;
+    } else if (draft && draft->Library()) {
         const LibraryStatus status = impl_->CurrentLibraryStatus();
         if (!status.Online()) {
             error = status.message;
@@ -9684,7 +9688,10 @@ bool NodeApp::RetryProjectTransfer(
         transfer->state = ProjectTransferState::Pending;
         transfer->attempts = 0;
         transfer->error.clear();
-        job->stage = JobStage::Uploading;
+        // A job that already renders keeps its stage; the computer joins it
+        // when it is ready. Only a job in preparation waits for the copy again.
+        if (job->stage == JobStage::UploadFailed || job->stage == JobStage::ReadyToConfigure)
+            job->stage = JobStage::Uploading;
     }
     if (!impl_->PersistJobs(jobId, &error)) return false;
     impl_->Notify();
