@@ -82,26 +82,45 @@ USAGE
 COMMANDS
   help [<command>]    Show this help, or the help for one command.
   version             Show the version of this program.
-  status              Show this computer and the other computers in the farm.
-  jobs                Show all jobs.
-  job <job-id>        Show one job and the status of each frame.
+
+  Jobs
   inspect <project>   Read a project and examine its external files.
                       This command does not create a job.
   submit <project>    Read a project, make a copy of it, and create a job.
   test <job-id>       Set the frame range of a job and render its test frames.
   start <job-id>      Render all frames of a job after the test frames are complete.
+  wait <job-id>       Wait until a job stops its current work.
+  jobs                Show all jobs.
+  job <job-id>        Show one job and the status of each frame.
+  log <job-id>        Show the Blender log of one frame.
+  output <job-id>     Show the output folder and the images of a job.
   stop <job-id>       Stop a job. Complete frames stay complete.
   resume <job-id>     Render the stopped frames of a job again.
   retry <job-id>      Render the failed frames of a job again.
+  priority <job-id>   Change the priority of a job.
+  workers <job-id>    Show or change the computers that render a job.
+  save <job-id>       Copy the images of a complete job to a folder.
   delete <job-id>     Stop a job and remove its files from the project storage.
-  storage [<mode>]    Show or change where projects and images are stored.
+
+  This computer
   serve               Run this computer as a node without the desktop window.
+  status              Show this computer and the other computers in the farm.
+  settings            Show or change the settings of this computer.
+  profiles            Show or change the Blender profiles.
+  storage             Show or change where projects and images are stored.
+  peers               Show the other computers, or connect to one.
+  update              Find or install a new version from another computer.
+  contributions       Show the frames that this computer rendered for others.
 
 OPTIONS FOR ALL COMMANDS
   --json              Write the result as one JSON object on one line.
                       Use this option in scripts and agents.
-  --data-dir <folder> Use this data folder.
-                      The default folder is %LOCALAPPDATA%\RenderMesh.
+  --data-dir <folder> Use this data folder. The default is the environment
+                      variable RENDERMESH_DATA_DIR, or
+                      %LOCALAPPDATA%\RenderMesh.
+  --port <port>       Connect to the node on this TCP port. Use it only when
+                      the node runs with "serve --port". The default is the
+                      port in the settings.
 
 EXIT CODES
   0  The operation is complete.
@@ -111,8 +130,8 @@ EXIT CODES
      Start the desktop application or run "RenderMesh.exe serve".
 
 NOTES
-  The commands status, jobs, job, submit, test, start, stop, resume, retry,
-  delete and storage send the operation to the RenderMesh process on this computer.
+  All commands except help, version, inspect and serve send the operation to
+  the RenderMesh process on this computer.
   With --json, the key "ok" tells if the operation is complete.
   If "ok" is false, the key "error" gives the cause.
   In cmd.exe, use "start /wait RenderMesh.exe <command>" to see the output
@@ -131,13 +150,92 @@ const CommandHelp kCommandHelp[] = {
   The output gives the version, the shared state, the idle time, the
   renderer path and the project storage folder of this computer.
   For each other computer, the output gives the address, the version and the
-  state.
+  state. The text output does not show the matching ID.
 )"},
     {"jobs", R"(RenderMesh.exe jobs [--json]
   Show all jobs, the newest job first.
   For each job, the output gives the job ID, the stage and the frame counts.
   Stages: uploading, upload_failed, ready, testing, test_completed,
   test_failed, rendering, completed, failed, stopped.
+)"},
+    {"wait", R"(RenderMesh.exe wait <job-id> [--timeout <seconds>] [--json]
+  Wait while a job is in the stage uploading, testing or rendering.
+  Exit code 0: the stage is ready, test_completed or completed.
+  Exit code 1: the stage is upload_failed, test_failed, failed or stopped, or
+  the time is over. The job continues after a timeout.
+  --timeout <seconds>  Wait no longer than this time. Without this option, the
+                       command waits until the job stops its current work.
+)"},
+    {"log", R"(RenderMesh.exe log <job-id> --frame <n> [--tail <lines>] [--json]
+  Show the Blender log of one frame. While the frame renders, the output is the
+  log until now.
+  --frame <n>         The frame number.
+  --tail <lines>      Show only the last lines.
+)"},
+    {"output", R"(RenderMesh.exe output <job-id> [--json]
+  Show the output folder of a job and the image of each complete frame.
+)"},
+    {"priority", R"(RenderMesh.exe priority <job-id> high|normal [--json]
+  Change the priority of a job. Jobs with high priority get computers first.
+  Frames that render now continue.
+)"},
+    {"workers", R"(RenderMesh.exe workers <job-id> [--add <list>] [--remove <list>]
+                        [--retry <list>] [--json]
+  Show or change the computers that render a job.
+  Without options, the output gives each computer, its state and the cause when
+  it cannot render the job.
+  A list contains computer names or node IDs with commas between them.
+  --add <list>        Let these computers render the job.
+  --remove <list>     Do not give new frames to these computers.
+  --retry <list>      Examine or copy the project again after a failure.
+)"},
+    {"save", R"(RenderMesh.exe save <job-id> <folder> [--json]
+  Copy the images of a complete job to a folder. RenderMesh makes a folder for
+  the job in it. The original images stay in the output folder.
+)"},
+    {"settings", R"(RenderMesh.exe settings [--show-matching-id] [--json]
+RenderMesh.exe settings set [<options>] [--json]
+  Show or change the settings of this computer. The settings page of the
+  desktop application uses the same rules.
+  --show-matching-id     Show the matching ID. Without this option, the output
+                         only tells that the ID is set.
+  Options of "settings set":
+  --name <name>          The name that other computers see.
+  --share on|off         Render frames for other computers. The default is off.
+  --idle <seconds>       Accept frames after this time without mouse and
+                         keyboard input. Use 1 to 86400. The default is 180.
+  --matching-id <id>|new The six digits that connect the computers of a farm.
+                         All computers must use the same ID. "new" makes one.
+  --blender <path>       The path of blender.exe for the active profile.
+  --auto-start on|off    Start the desktop application when you sign in.
+  --silent-start on|off  With auto-start, start in the notification area.
+)"},
+    {"profiles", R"(RenderMesh.exe profiles [--json]
+RenderMesh.exe profiles add --name <name> --path <blender.exe> [--json]
+RenderMesh.exe profiles edit <id> [--name <name>] [--path <blender.exe>] [--json]
+RenderMesh.exe profiles use <id> [--json]
+RenderMesh.exe profiles delete <id> [--json]
+  Show or change the Blender profiles. New jobs use the active profile.
+  "add" makes the new profile active.
+)"},
+    {"peers", R"(RenderMesh.exe peers [--json]
+RenderMesh.exe peers connect <address>:<port> [--json]
+  Show the other computers, or connect to one by its IPv4 address. Use this
+  command when RenderMesh does not find the computer. The two computers must
+  have the same matching ID. The default port of RenderMesh is 8391.
+)"},
+    {"update", R"(RenderMesh.exe update [--json]
+RenderMesh.exe update install [--json]
+  Find a new version on the other computers of the farm.
+  "install" downloads the program, verifies it, and starts RenderMesh again.
+  If the new version does not start, the old version comes back.
+  Stop the frames that render on this computer before you install.
+  A version with a suffix, for example "0.3.0-nas.1", does not take updates.
+)"},
+    {"contributions", R"(RenderMesh.exe contributions [--json]
+RenderMesh.exe contributions clear <package-id>|all [--json]
+  Show the frame packages that this computer rendered for other computers.
+  "clear" removes records from the list. It does not remove images.
 )"},
     {"job", R"(RenderMesh.exe job <job-id> [--json]
   Show one job and the status of each frame.
@@ -170,7 +268,7 @@ const CommandHelp kCommandHelp[] = {
 )"},
     {"test", R"(RenderMesh.exe test <job-id> [--frames <first>-<last>] [--step <n>]
                      [--package <n>] [--test-frames <list>]
-                     [--output <folder>] [--json]
+                     [--output <folder>] [--wait] [--timeout <seconds>] [--json]
   Set the frame range of a job and render its test frames.
   Use this command when the job stage is "ready".
   --frames <first>-<last>  Render only these frames.
@@ -183,20 +281,31 @@ const CommandHelp kCommandHelp[] = {
                            or "1-3". The default is the first frame.
   --output <folder>        NAS mode only. Write the images below this folder.
                            RenderMesh makes a folder for the job in it.
+  --wait                   Wait until the test frames are complete. The exit
+                           code is 1 if a test frame failed.
+  --timeout <seconds>      Wait no longer than this time.
 )"},
-    {"start", R"(RenderMesh.exe start <job-id> [--json]
+    {"start", R"(RenderMesh.exe start <job-id> [--wait] [--timeout <seconds>] [--json]
   Render all frames of a job.
   Use this command when the job stage is "test_completed".
+  --wait               Wait until the job is complete. The exit code is 1 if a
+                       frame failed or the job stopped.
+  --timeout <seconds>  Wait no longer than this time.
 )"},
     {"stop", R"(RenderMesh.exe stop <job-id> [--json]
   Stop a job. Complete frames stay complete.
   A computer that renders a frame completes that frame and then stops.
 )"},
-    {"resume", R"(RenderMesh.exe resume <job-id> [--json]
+    {"resume", R"(RenderMesh.exe resume <job-id> [--wait] [--timeout <seconds>] [--json]
   Render the stopped frames of a job again.
+  --wait and --timeout operate as for the command "start".
 )"},
-    {"retry", R"(RenderMesh.exe retry <job-id> [--json]
+    {"retry", R"(RenderMesh.exe retry <job-id> [--frame <n>] [--wait]
+                      [--timeout <seconds>] [--json]
   Render the failed frames of a job again.
+  --frame <n>          Render only this failed frame again. With --wait, the
+                       exit code gives the result of this frame only.
+  --wait and --timeout operate as for the command "start".
 )"},
     {"delete", R"(RenderMesh.exe delete <job-id> [--json]
   Stop a job and remove its files from the project storage.
@@ -207,6 +316,8 @@ const CommandHelp kCommandHelp[] = {
 RenderMesh.exe storage nas <folder> [--json]
 RenderMesh.exe storage output [<folder>] [--json]
 RenderMesh.exe storage local [--json]
+RenderMesh.exe storage check [<folder>] [--json]
+RenderMesh.exe storage move <folder> [--json]
   Show or change where this computer stores projects and images.
   storage               Show the current mode and the status of the NAS library.
   storage nas <folder>  Use a folder on a NAS as the shared library. All
@@ -217,6 +328,12 @@ RenderMesh.exe storage local [--json]
   storage output <folder>  Write the images of new jobs below this NAS folder.
                         Without a folder, use "outputs" in the shared library.
   storage local         Copy projects to the computers, without a NAS.
+  storage check         Examine the NAS library now: connection, permission to
+                        write, free space and the computers that use it.
+  storage check <folder>  Examine a folder before you select it.
+  storage move <folder> Move the project storage of this computer to an empty
+                        folder. In NAS mode, it contains only logs and small
+                        control files. The node stops while the files move.
 )"},
     {"serve", R"(RenderMesh.exe serve [--port <port>] [--data-dir <folder>]
   Run this computer as a node without the desktop window.
@@ -256,8 +373,10 @@ struct Arguments {
 
 const std::set<std::string> kValueOptions = {
     "--data-dir", "--name", "--frames", "--step", "--package", "--test-frames", "--port",
-    "--output"};
-const std::set<std::string> kFlagOptions = {"--json", "--ignore-warnings", "--wait"};
+    "--output", "--timeout", "--frame", "--tail", "--add", "--remove", "--retry", "--share",
+    "--idle", "--matching-id", "--blender", "--auto-start", "--silent-start", "--path"};
+const std::set<std::string> kFlagOptions = {
+    "--json", "--ignore-warnings", "--wait", "--show-matching-id"};
 
 Arguments Parse(int count, LPWSTR* values) {
     Arguments arguments;
@@ -333,12 +452,15 @@ private:
 
 class LocalNode {
 public:
-    explicit LocalNode(const fs::path& dataDir) {
+    LocalNode(const fs::path& dataDir, int port) : dataDir_(dataDir) {
         const fs::path configPath = dataDir / L"config.json";
         if (!fs::is_regular_file(configPath)) return;
         config_ = ConfigStore(dataDir).Load();
+        if (port) config_.httpPort = port;
         available_ = true;
     }
+
+    const fs::path& DataDir() const { return dataDir_; }
 
     bool Configured() const { return available_; }
     const Config& Settings() const { return config_; }
@@ -376,6 +498,7 @@ public:
     }
 
 private:
+    fs::path dataDir_;
     Config config_;
     bool available_ = false;
 };
@@ -448,6 +571,16 @@ std::string StorageText(const json& values) {
         "Free space: " + std::to_string(library.value("free_bytes", uint64_t{0}) >> 30) +
             " GiB\n" +
         "Images:     " + library.value("default_output", "") + "\n";
+}
+
+std::string PeerLine(const json& peer) {
+    return "Peer:       " + peer.value("name", "") + "  " + peer.value("address", "") + "  " +
+        peer.value("app_version", "") + "  " +
+        (peer.value("share", false) ? "sharing" : "not sharing") +
+        (peer.value("renderer_ready", false) ? "" : ", no renderer") +
+        (peer.value("library_id", "").empty() ? ""
+             : peer.value("library_ready", false) ? ", NAS library" : ", NAS not available") +
+        "\n";
 }
 
 // ------------------------------------------------------------------ commands
@@ -557,9 +690,15 @@ int Submit(const Arguments& arguments, Reporter& reporter, LocalNode& node,
                                 job.value("stage", "") + "\n");
 }
 
-int Storage(const Arguments& arguments, Reporter& reporter, LocalNode& node) {
+int StorageCheck(const Arguments& arguments, Reporter& reporter, LocalNode& node);
+int StorageMove(const Arguments& arguments, Reporter& reporter, LocalNode& node, Output& output);
+
+int Storage(const Arguments& arguments, Reporter& reporter, LocalNode& node, Output& output) {
     const auto& words = arguments.positional;
     const std::string mode = words.empty() ? "" : WideToUtf8(words.front());
+    if (mode == "check" && words.size() <= 2) return StorageCheck(arguments, reporter, node);
+    if (mode == "move" && words.size() == 2)
+        return StorageMove(arguments, reporter, node, output);
     const bool valid = words.empty() || (mode == "local" && words.size() == 1) ||
         (mode == "nas" && words.size() == 2) || (mode == "output" && words.size() <= 2);
     if (!valid)
@@ -584,9 +723,98 @@ int Storage(const Arguments& arguments, Reporter& reporter, LocalNode& node) {
     return reporter.Success(result, StorageText(result));
 }
 
+// Polls a job until it is no longer in an active stage. The job itself is not
+// changed by a timeout. Writes progress in text mode.
+// With `frame`, only the result of that frame counts: other failed frames of the
+// job do not make the wait fail.
+int WaitForJob(const Arguments& arguments, Reporter& reporter, LocalNode& node,
+               const std::string& id, Output& output, json details = json::object(),
+               std::optional<int> frame = std::nullopt) {
+    int timeout = 0;
+    if (const auto value = arguments.Option("--timeout");
+        !value.empty() && (!ParseInt(value, timeout) || timeout < 1))
+        return reporter.Failure(kExitUsage, "--timeout needs a number of seconds.");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout);
+    std::string shown;
+    int unanswered = 0;
+    for (;;) {
+        json reply;
+        std::string error;
+        int code = 0;
+        // The node does not answer for some seconds while an update restarts it.
+        if (!node.Call("GET", std::string("/v5/local/job?frames=") + (frame ? "1" : "0") +
+                           "&id=" + id, {}, reply, error, code)) {
+            if (++unanswered >= 15) return reporter.Failure(kExitNotRunning, error, details);
+            Sleep(1000);
+            continue;
+        }
+        unanswered = 0;
+        if (!reply.value("ok", false))
+            return reporter.Failure(kExitFailed, reply.value("error", "The job is not found."));
+        json job = reply["job"];
+        json single;
+        for (const auto& row : job.value("frames", json::array()))
+            if (frame && row.value("frame", -1) == *frame) single = row;
+        job.erase("frames");
+        const std::string stage = job.value("stage", "");
+        details["job"] = job;
+        if (!single.is_null()) {
+            details["frame"] = single;
+            const std::string state = single.value("state", "");
+            const std::string text = "Frame " + std::to_string(*frame) + ": " + state;
+            if (state == "completed")
+                return reporter.Success(details, text + "  " + single.value("output", "") + "\n");
+            if (state == "failed" || state == "stopped")
+                return reporter.Failure(kExitFailed, text + ". " + single.value("error", ""),
+                                        details);
+        }
+        if (!frame && stage != "uploading" && stage != "testing" && stage != "rendering") {
+            const bool success =
+                stage == "ready" || stage == "test_completed" || stage == "completed";
+            if (success) return reporter.Success(details, JobText(job, false));
+            const int failed = job.value("frames_failed", 0);
+            return reporter.Failure(
+                kExitFailed, "The job stage is " + stage +
+                    (failed ? ". Failed frames: " + std::to_string(failed) +
+                         ". Run \"RenderMesh.exe job " + id + "\" to see the cause" : "") + ".",
+                details);
+        }
+        const std::string progress = stage + " " +
+            std::to_string(job.value("frames_completed", 0)) + "/" +
+            std::to_string(job.value("frames_total", 0));
+        if (!arguments.json && progress != shown) output.Out(progress + "\n");
+        shown = progress;
+        if (timeout && std::chrono::steady_clock::now() >= deadline)
+            return reporter.Failure(kExitFailed, "The time is over. The job continues; its "
+                                    "stage is " + stage + ".", details);
+        Sleep(1000);
+    }
+}
+
+// Sends a request and reports a refusal. Returns nothing when it failed; the
+// exit code is then in `exitCode`.
+std::optional<json> Request(LocalNode& node, Reporter& reporter, const char* method,
+                            const std::string& path, const json& body, int& exitCode,
+                            time_t timeoutSeconds = 60) {
+    json reply;
+    std::string error;
+    int code = 0;
+    if (!node.Call(method, path, body, reply, error, code, timeoutSeconds)) {
+        exitCode = reporter.Failure(kExitNotRunning, error);
+        return std::nullopt;
+    }
+    if (!reply.value("ok", false)) {
+        exitCode = reporter.Failure(kExitFailed, reply.value("error", "The operation failed."));
+        return std::nullopt;
+    }
+    reply.erase("ok");
+    return reply;
+}
+
 int JobAction(const Arguments& arguments, Reporter& reporter, LocalNode& node,
-              const std::string& action, const std::string& id) {
+              const std::string& action, const std::string& id, Output& output) {
     json body = {{"action", action}, {"id", id}};
+    int number = 0;
     if (action == "test") {
         const std::wstring frames = arguments.Option("--frames");
         if (!frames.empty()) {
@@ -598,7 +826,6 @@ int JobAction(const Arguments& arguments, Reporter& reporter, LocalNode& node,
             body["frame_start"] = first;
             body["frame_end"] = last;
         }
-        int number = 0;
         if (const auto step = arguments.Option("--step"); !step.empty()) {
             if (!ParseInt(step, number) || number < 1)
                 return reporter.Failure(kExitUsage, "--step needs a number of 1 or more.");
@@ -613,19 +840,382 @@ int JobAction(const Arguments& arguments, Reporter& reporter, LocalNode& node,
             body["test_frames"] = WideToUtf8(tests);
         if (const auto folder = arguments.Option("--output"); !folder.empty())
             body["output"] = WideToUtf8(fs::absolute(folder).wstring());
+    } else if (action == "retry") {
+        if (const auto frame = arguments.Option("--frame"); !frame.empty()) {
+            if (!ParseInt(frame, number))
+                return reporter.Failure(kExitUsage, "--frame needs a frame number.");
+            body["action"] = "retry_frame";
+            body["frame"] = number;
+        }
+    } else if (action == "priority") {
+        const std::string value = WideToUtf8(arguments.positional[1]);
+        if (value != "high" && value != "normal")
+            return reporter.Failure(kExitUsage, "The priority is \"high\" or \"normal\".");
+        body["high"] = value == "high";
+    } else if (action == "save") {
+        body["destination"] = WideToUtf8(fs::absolute(arguments.positional[1]).wstring());
     }
-    json reply;
-    std::string error;
-    int code = 0;
-    if (!node.Call("POST", "/v5/local/job-action", body, reply, error, code))
-        return reporter.Failure(kExitNotRunning, error);
-    if (!reply.value("ok", false))
-        return reporter.Failure(kExitFailed, reply.value("error", "The operation failed."));
-    reply.erase("ok");
-    if (reply.value("notice", "").empty()) reply.erase("notice");
-    if (action == "delete") return reporter.Success(reply, "Job " + id + " deleted.\n");
-    return reporter.Success(reply, JobText(reply["job"], false) +
-        (reply.contains("notice") ? reply["notice"].get<std::string>() + "\n" : std::string{}));
+    int exitCode = 0;
+    auto reply = Request(node, reporter, "POST", "/v5/local/job-action", body, exitCode,
+                         action == "save" ? 86400 : 120);
+    if (!reply) return exitCode;
+    if (action == "delete") return reporter.Success(*reply, "Job " + id + " deleted.\n");
+    const std::string notice = reply->value("notice", "");
+    if (notice.empty()) reply->erase("notice");
+    if (arguments.flags.contains("--wait"))
+        return WaitForJob(arguments, reporter, node, id, output,
+                          notice.empty() ? json::object() : json{{"notice", notice}},
+                          body.contains("frame") ? std::optional(number) : std::nullopt);
+    return reporter.Success(*reply, JobText((*reply)["job"], false) +
+                            (notice.empty() ? "" : notice + "\n"));
+}
+
+int FrameLog(const Arguments& arguments, Reporter& reporter, LocalNode& node,
+             const std::string& id) {
+    int frame = 0, tail = 0;
+    if (!ParseInt(arguments.Option("--frame"), frame))
+        return reporter.Failure(kExitUsage, "The command \"log\" needs --frame <n>.");
+    if (const auto lines = arguments.Option("--tail");
+        !lines.empty() && (!ParseInt(lines, tail) || tail < 1))
+        return reporter.Failure(kExitUsage, "--tail needs a number of lines.");
+    int exitCode = 0;
+    auto reply = Request(node, reporter, "GET", "/v5/local/frame-log?id=" + id + "&frame=" +
+                             std::to_string(frame), {}, exitCode);
+    if (!reply) return exitCode;
+    std::string text = reply->value("log", "");
+    if (tail) {
+        size_t start = text.size();
+        while (start > 0 && text[start - 1] == '\n') --start;
+        for (int line = 0; line < tail && start != std::string::npos && start > 0; ++line)
+            start = text.rfind('\n', start - 1);
+        text = start == std::string::npos ? text : text.substr(start ? start + 1 : 0);
+        (*reply)["log"] = text;
+    }
+    const std::string error = reply->value("error", "");
+    return reporter.Success(
+        *reply, "Frame " + std::to_string(frame) + ": " + reply->value("state", "") + "  " +
+            reply->value("node", "") + "\n" + (error.empty() ? "" : "Error: " + error + "\n") +
+            (text.empty() ? "There is no log for this frame.\n" : "\n" + text + "\n"));
+}
+
+int JobOutput(Reporter& reporter, LocalNode& node, const std::string& id) {
+    int exitCode = 0;
+    auto reply = Request(node, reporter, "GET", "/v5/local/job?id=" + id, {}, exitCode);
+    if (!reply) return exitCode;
+    const json& job = (*reply)["job"];
+    json frames = json::array();
+    std::string text = "Folder:     " + job.value("output_directory", "") + "\n";
+    for (const auto& frame : job.value("frames", json::array())) {
+        if (frame.value("output", "").empty()) continue;
+        frames.push_back({{"frame", frame.value("frame", 0)},
+                          {"output", frame.value("output", "")},
+                          {"artifacts", frame.value("artifacts", json::array())}});
+        text += std::to_string(frame.value("frame", 0)) + "  " + frame.value("output", "") + "\n";
+        for (const auto& path : frame.value("artifacts", json::array()))
+            text += "    " + path.get<std::string>() + "\n";
+    }
+    if (frames.empty()) text += "There are no complete frames.\n";
+    return reporter.Success({{"job_id", id}, {"stage", job.value("stage", "")},
+                             {"output_directory", job.value("output_directory", "")},
+                             {"frames", std::move(frames)}}, text);
+}
+
+std::vector<std::string> SplitList(const std::wstring& text) {
+    std::vector<std::string> values;
+    std::string current;
+    for (const char ch : WideToUtf8(text) + ",") {
+        if (ch != ',') {
+            current.push_back(ch);
+            continue;
+        }
+        while (!current.empty() && current.front() == ' ') current.erase(0, 1);
+        while (!current.empty() && current.back() == ' ') current.pop_back();
+        if (!current.empty()) values.push_back(current);
+        current.clear();
+    }
+    return values;
+}
+
+int Workers(const Arguments& arguments, Reporter& reporter, LocalNode& node,
+            const std::string& id) {
+    int exitCode = 0;
+    auto reply = Request(node, reporter, "GET", "/v5/local/job-workers?id=" + id, {}, exitCode);
+    if (!reply) return exitCode;
+    const json known = (*reply)["workers"];
+    std::string problem;
+    auto resolve = [&](const char* option) {
+        std::vector<std::string> ids;
+        for (const auto& value : SplitList(arguments.Option(option))) {
+            std::vector<std::string> matches;
+            for (const auto& row : known)
+                if (row.value("node_id", "") == value || row.value("name", "") == value)
+                    matches.push_back(row.value("node_id", ""));
+            if (matches.size() == 1) ids.push_back(matches.front());
+            else if (problem.empty())
+                problem = matches.empty()
+                    ? "There is no computer \"" + value + "\"."
+                    : "More than one computer has the name \"" + value + "\". Use the node ID.";
+        }
+        return ids;
+    };
+    const auto added = resolve("--add"), removed = resolve("--remove"),
+               retried = resolve("--retry");
+    if (!problem.empty()) return reporter.Failure(kExitUsage, problem, *reply);
+    if (!added.empty() || !removed.empty() || !retried.empty()) {
+        json body = {{"id", id}, {"retry", retried}};
+        if (!added.empty() || !removed.empty()) {
+            std::set<std::string> selected(added.begin(), added.end());
+            for (const auto& row : known)
+                if (row.value("selected", false)) selected.insert(row.value("node_id", ""));
+            for (const auto& value : removed) selected.erase(value);
+            body["workers"] = selected;
+        }
+        reply = Request(node, reporter, "POST", "/v5/local/job-workers", body, exitCode);
+        if (!reply) return exitCode;
+    }
+    std::string text;
+    for (const auto& row : (*reply)["workers"])
+        text += std::string(row.value("selected", false) ? "* " : "  ") + row.value("name", "") +
+            "  " + row.value("node_id", "") + "  " + row.value("state", "") +
+            (row.value("detail", "").empty() ? "" : "  " + row.value("detail", "")) + "\n";
+    if (text.empty()) text = "No other computers found. This computer renders the job.\n";
+    else text += "* renders this job\n";
+    return reporter.Success(*reply, text);
+}
+
+bool ParseSwitch(const std::wstring& text, bool& value) {
+    value = text == L"on";
+    return value || text == L"off";
+}
+
+std::string SettingsText(const json& settings) {
+    auto onOff = [&](const char* key) {
+        return std::string(settings.value(key, false) ? "on" : "off");
+    };
+    return "Name:         " + settings.value("name", "") + "\n" +
+        "Sharing:      " + onOff("share") + "\n" +
+        "Idle time:    " + std::to_string(settings.value("idle_after_seconds", 0)) + " s\n" +
+        "Matching ID:  " + (settings.contains("matching_id")
+            ? settings.value("matching_id", "")
+            : std::string("set (use --show-matching-id to see it)")) +
+            (settings.value("pairing_pending", false) ? ", waiting for pairing" : "") + "\n" +
+        "Blender:      " + (settings.value("blender_path", "").empty()
+            ? std::string("not found") : settings.value("blender_path", "")) + "\n" +
+        "Auto-start:   " + onOff("auto_start") +
+            (settings.value("silent_auto_start", false) ? ", silent" : "") + "\n" +
+        "Storage:      " + settings.value("storage_mode", "") + ", " +
+            settings.value("project_storage", "") + "\n" +
+        "Ports:        TCP " + std::to_string(settings.value("http_port", 0)) + ", UDP " +
+            std::to_string(settings.value("discovery_port", 0)) + "\n";
+}
+
+int Settings(const Arguments& arguments, Reporter& reporter, LocalNode& node) {
+    const auto& words = arguments.positional;
+    if (words.size() > 1 || (words.size() == 1 && words[0] != L"set"))
+        return reporter.Failure(kExitUsage, "Use \"settings\" or \"settings set <options>\".");
+    int exitCode = 0;
+    if (words.empty()) {
+        auto reply = Request(node, reporter, "GET",
+                             arguments.flags.contains("--show-matching-id")
+                                 ? "/v5/local/settings?matching_id=1" : "/v5/local/settings",
+                             {}, exitCode);
+        if (!reply) return exitCode;
+        return reporter.Success({{"settings", (*reply)["settings"]}},
+                                SettingsText((*reply)["settings"]));
+    }
+    json body = json::object();
+    for (const auto& [option, key] : {std::pair{"--name", "name"},
+                                      std::pair{"--matching-id", "matching_id"}})
+        if (const auto value = arguments.Option(option); !value.empty())
+            body[key] = WideToUtf8(value);
+    if (const auto value = arguments.Option("--blender"); !value.empty())
+        body["blender_path"] = WideToUtf8(fs::absolute(value).wstring());
+    for (const auto& [option, key] : {std::pair{"--share", "share"},
+                                      std::pair{"--auto-start", "auto_start"},
+                                      std::pair{"--silent-start", "silent_auto_start"}}) {
+        const auto text = arguments.Option(option);
+        bool value = false;
+        if (text.empty()) continue;
+        if (!ParseSwitch(text, value))
+            return reporter.Failure(kExitUsage, std::string(option) + " needs \"on\" or \"off\".");
+        body[key] = value;
+    }
+    if (const auto value = arguments.Option("--idle"); !value.empty()) {
+        int seconds = 0;
+        if (!ParseInt(value, seconds))
+            return reporter.Failure(kExitUsage, "--idle needs a number of seconds.");
+        body["idle_after_seconds"] = seconds;
+    }
+    if (body.empty())
+        return reporter.Failure(kExitUsage, "\"settings set\" needs one option or more. Run "
+                                "\"RenderMesh.exe help settings\".");
+    auto reply = Request(node, reporter, "POST", "/v5/local/settings", body, exitCode);
+    if (!reply) return exitCode;
+    return reporter.Success(*reply, SettingsText((*reply)["settings"]));
+}
+
+int Profiles(const Arguments& arguments, Reporter& reporter, LocalNode& node) {
+    const auto& words = arguments.positional;
+    const std::string action = words.empty() ? "" : WideToUtf8(words[0]);
+    const bool needsId = action == "edit" || action == "use" || action == "delete";
+    const std::wstring name = arguments.Option("--name"), path = arguments.Option("--path");
+    if ((!words.empty() && !needsId && action != "add") ||
+        words.size() != (words.empty() ? 0u : needsId ? 2u : 1u) ||
+        (action == "add" && (name.empty() || path.empty())) ||
+        (action == "edit" && name.empty() && path.empty()))
+        return reporter.Failure(kExitUsage, "The arguments are not correct. Run "
+                                "\"RenderMesh.exe help profiles\".");
+    int exitCode = 0;
+    json body = {{"action", action}, {"id", needsId ? WideToUtf8(words[1]) : std::string{}}};
+    if (!name.empty()) body["name"] = WideToUtf8(name);
+    if (!path.empty()) body["path"] = WideToUtf8(fs::absolute(path).wstring());
+    auto reply = words.empty()
+        ? Request(node, reporter, "GET", "/v5/local/settings", {}, exitCode)
+        : Request(node, reporter, "POST", "/v5/local/profiles", body, exitCode);
+    if (!reply) return exitCode;
+    json result = {{"profiles", (*reply)["profiles"]}};
+    if (reply->contains("id")) result["id"] = (*reply)["id"];
+    std::string text;
+    for (const auto& row : result["profiles"])
+        text += std::string(row.value("active", false) ? "* " : "  ") + row.value("id", "") +
+            "  " + row.value("name", "") + "  " + row.value("path", "") + "\n";
+    return reporter.Success(result, text + "* active profile\n");
+}
+
+int Peers(const Arguments& arguments, Reporter& reporter, LocalNode& node) {
+    const auto& words = arguments.positional;
+    int exitCode = 0;
+    if (!words.empty()) {
+        if (words[0] != L"connect" || words.size() != 2)
+            return reporter.Failure(kExitUsage, "Use \"peers\" or \"peers connect "
+                                    "<address>:<port>\".");
+        auto reply = Request(node, reporter, "POST", "/v5/local/peers",
+                             {{"endpoint", WideToUtf8(words[1])}}, exitCode);
+        if (!reply) return exitCode;
+        return reporter.Success(*reply, reply->value("message", "") + "\n");
+    }
+    auto reply = Request(node, reporter, "GET", "/v5/local/status", {}, exitCode);
+    if (!reply) return exitCode;
+    std::string text;
+    for (const auto& peer : (*reply)["peers"]) text += PeerLine(peer);
+    if (text.empty()) text = "No other computers found.\n";
+    return reporter.Success({{"peers", (*reply)["peers"]}}, text);
+}
+
+int Update(const Arguments& arguments, Reporter& reporter, LocalNode& node, Output& output) {
+    const auto& words = arguments.positional;
+    if (words.size() > 1 || (words.size() == 1 && words[0] != L"install"))
+        return reporter.Failure(kExitUsage, "Use \"update\" or \"update install\".");
+    const bool install = !words.empty();
+    if (install && !arguments.json) output.Out("Downloading and verifying the update...\n");
+    int exitCode = 0;
+    auto reply = Request(node, reporter, "POST", "/v5/local/update", {{"install", install}},
+                         exitCode, 900);
+    if (!reply) return exitCode;
+    const std::string current = reply->value("current_version", "");
+    if (!reply->value("available", false)) {
+        const std::string text = "Version " + current + ". No new version found.\n";
+        return install ? reporter.Failure(kExitFailed, "No new version found.", *reply)
+                       : reporter.Success(*reply, text);
+    }
+    const std::string version = reply->value("version", "");
+    if (!install)
+        return reporter.Success(*reply, "Version " + current + ". Version " + version +
+                                " is available from " + reply->value("from", "") + ".\n");
+    // The program replaces itself and starts again with the same options.
+    for (int attempt = 0; attempt < 90; ++attempt) {
+        Sleep(1000);
+        json status;
+        std::string error;
+        int code = 0;
+        if (!node.Call("GET", "/v5/local/status", {}, status, error, code) ||
+            !status.contains("node") || status["node"].value("version", "") != version)
+            continue;
+        (*reply)["current_version"] = version;
+        (*reply)["installed"] = true;
+        return reporter.Success(*reply, "Version " + version + " is installed.\n");
+    }
+    return reporter.Failure(kExitFailed, "The new version did not answer. Read the log in the "
+                            "data folder.", *reply);
+}
+
+int Contributions(const Arguments& arguments, Reporter& reporter, LocalNode& node) {
+    const auto& words = arguments.positional;
+    int exitCode = 0;
+    std::optional<json> reply;
+    if (words.empty()) {
+        reply = Request(node, reporter, "GET", "/v5/local/contributions", {}, exitCode);
+    } else {
+        if (words[0] != L"clear" || words.size() != 2)
+            return reporter.Failure(kExitUsage, "Use \"contributions\" or \"contributions clear "
+                                    "<package-id>|all\".");
+        const std::string id = WideToUtf8(words[1]);
+        const json body = id == "all" ? json{{"all", true}}
+                                      : json{{"package_ids", json::array({id})}};
+        reply = Request(node, reporter, "POST", "/v5/local/contributions", body, exitCode);
+    }
+    if (!reply) return exitCode;
+    std::string text;
+    for (const auto& row : (*reply)["contributions"])
+        text += row.value("package_id", "") + "  " + row.value("state", "") + "  " +
+            std::to_string(row.value("completed_frames", json::array()).size()) + "/" +
+            std::to_string(row.value("frames", json::array()).size()) + " frames  " +
+            row.value("job_name", "") + "  from " + row.value("origin", "") + "  " +
+            FormatTime(row.value("ended_at", int64_t{0})) + "\n";
+    if (text.empty()) text = "There are no contributions.\n";
+    return reporter.Success(*reply, text);
+}
+
+int StorageCheck(const Arguments& arguments, Reporter& reporter, LocalNode& node) {
+    const auto& words = arguments.positional;
+    int exitCode = 0;
+    auto reply = Request(node, reporter, "POST", "/v5/local/storage-check",
+                         {{"folder", words.size() < 2 ? std::string{}
+                               : WideToUtf8(fs::absolute(words[1]).wstring())}}, exitCode, 300);
+    if (!reply) return exitCode;
+    std::string text = "Folder:     " + reply->value("path", "") + "\n" +
+        "Library:    " + (reply->value("library_id", "").empty()
+            ? std::string("none yet") : reply->value("library_id", "")) + "\n" +
+        "Free space: " + std::to_string(reply->value("free_bytes", uint64_t{0}) >> 30) +
+            " GiB\nThis computer can read and write the folder.\n";
+    for (const auto& row : reply->value("computers", json::array()))
+        text += "Computer:   " + row.value("name", "") + "  " + row.value("version", "") +
+            "  " + FormatTime(row.value("seen_at", int64_t{0})) + "\n";
+    return reporter.Success(*reply, text);
+}
+
+// The node stops while its files move. It writes the progress to a file.
+int StorageMove(const Arguments& arguments, Reporter& reporter, LocalNode& node,
+                Output& output) {
+    const std::string folder =
+        WideToUtf8(fs::absolute(arguments.positional[1]).wstring());
+    int exitCode = 0;
+    if (!Request(node, reporter, "POST", "/v5/local/storage-move", {{"folder", folder}},
+                 exitCode))
+        return exitCode;
+    int shown = -1;
+    for (;;) {
+        Sleep(500);
+        const json state = json::parse(
+            ReadFileText(node.DataDir() / L"storage-move.json"), nullptr, false);
+        if (!state.is_object()) continue;
+        const std::string name = state.value("state", "");
+        const std::string message = state.value("message", "");
+        if (name == "done")
+            return reporter.Success({{"project_storage", folder}, {"message", message}},
+                                    message + "\n");
+        if (name == "failed") return reporter.Failure(kExitFailed, message);
+        const HANDLE process =
+            OpenProcess(SYNCHRONIZE, FALSE, state.value("process", DWORD{0}));
+        const bool running = process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        if (process) CloseHandle(process);
+        if (!running)
+            return reporter.Failure(kExitFailed, "RenderMesh stopped while the files moved. The "
+                                    "old folder is still in use.");
+        const int percent = state.value("percent", 0);
+        if (!arguments.json && percent != shown) output.Out(std::to_string(percent) + " %\n");
+        shown = percent;
+    }
 }
 
 }  // namespace
@@ -659,31 +1249,44 @@ int RunCommandLine(int count, LPWSTR* values) {
     if (command == "version" || command == "--version")
         return reporter.Success({{"version", kRenderMeshAppVersion}},
                                 std::string("RenderMesh ") + kRenderMeshAppVersion + "\n");
-    static const std::set<std::string> known = {
-        "status", "jobs", "job", "inspect", "submit", "test", "start", "stop",
-        "resume", "retry", "delete", "storage"};
-    if (!known.contains(command))
+    // Number of arguments; -1 for commands that have their own subcommands.
+    static const std::map<std::string, int> known = {
+        {"status", 0}, {"jobs", 0}, {"job", 1}, {"inspect", 1}, {"submit", 1}, {"test", 1},
+        {"start", 1}, {"stop", 1}, {"resume", 1}, {"retry", 1}, {"delete", 1}, {"wait", 1},
+        {"log", 1}, {"output", 1}, {"workers", 1}, {"priority", 2}, {"save", 2},
+        {"storage", -1}, {"settings", -1}, {"profiles", -1}, {"peers", -1}, {"update", -1},
+        {"contributions", -1}};
+    const auto expected = known.find(command);
+    if (expected == known.end())
         return reporter.Failure(kExitUsage, "There is no command \"" + command +
                                 "\". Run \"RenderMesh.exe help\".");
-
-    const bool needsTarget = command != "status" && command != "jobs";
-    if (command != "storage" && needsTarget && arguments.positional.size() != 1)
-        return reporter.Failure(kExitUsage, "The command \"" + command +
-                                "\" needs one argument. Run \"RenderMesh.exe help " + command +
-                                "\".");
-    if (!needsTarget && !arguments.positional.empty())
+    if (expected->second == 0 && !arguments.positional.empty())
         return reporter.Failure(kExitUsage, "The command \"" + command +
                                 "\" does not use arguments.");
+    if (expected->second > 0 &&
+        arguments.positional.size() != static_cast<size_t>(expected->second))
+        return reporter.Failure(kExitUsage, "The command \"" + command + "\" needs " +
+                                (expected->second == 1 ? "one argument" : "two arguments") +
+                                ". Run \"RenderMesh.exe help " + command + "\".");
+    int port = 0;
+    if (const auto text = arguments.Option("--port");
+        !text.empty() && (!ParseInt(text, port) || port < 1024 || port > 65535))
+        return reporter.Failure(kExitUsage, "--port needs a number from 1024 to 65535.");
     InitializeLogging(arguments.dataDir);
     if (command == "inspect")
         return Inspect(arguments, reporter, fs::absolute(arguments.positional.front()));
 
-    LocalNode node(arguments.dataDir);
+    LocalNode node(arguments.dataDir, port);
     if (!node.Configured())
         return reporter.Failure(kExitNotRunning, "RenderMesh has no data in " +
                                 WideToUtf8(arguments.dataDir.wstring()) +
                                 ". Start RenderMesh one time on this computer.");
-    if (command == "storage") return Storage(arguments, reporter, node);
+    if (command == "storage") return Storage(arguments, reporter, node, output);
+    if (command == "settings") return Settings(arguments, reporter, node);
+    if (command == "profiles") return Profiles(arguments, reporter, node);
+    if (command == "peers") return Peers(arguments, reporter, node);
+    if (command == "update") return Update(arguments, reporter, node, output);
+    if (command == "contributions") return Contributions(arguments, reporter, node);
     if (command == "submit")
         return Submit(arguments, reporter, node, fs::absolute(arguments.positional.front()),
                       output);
@@ -698,7 +1301,7 @@ int RunCommandLine(int count, LPWSTR* values) {
         std::string text =
             "Computer:   " + self.value("name", "") + " (" + self.value("id", "") + ")\n" +
             "Version:    " + self.value("version", "") + "\n" +
-            "Matching ID " + self.value("matching_id", "") +
+            "Matching ID set" +
                 (self.value("pairing_pending", false) ? " (waiting for pairing)" : "") + "\n" +
             "Sharing:    " + (self.value("share", false) ? "on" : "off") + ", idle " +
                 std::to_string(self.value("idle_seconds", 0)) + " s of " +
@@ -707,10 +1310,7 @@ int RunCommandLine(int count, LPWSTR* values) {
                 ? self.value("renderer_path", "") : std::string("not found")) + "\n" +
             "Storage:    " + self.value("project_storage", "") + "\n" + StorageText(self);
         for (const auto& peer : reply["peers"])
-            text += "Peer:       " + peer.value("name", "") + "  " + peer.value("address", "") +
-                "  " + peer.value("app_version", "") + "  " +
-                (peer.value("share", false) ? "sharing" : "not sharing") +
-                (peer.value("renderer_ready", false) ? "" : ", no renderer") + "\n";
+            text += PeerLine(peer);
         if (reply["peers"].empty()) text += "Peer:       none found\n";
         return reporter.Success(reply, text);
     }
@@ -732,7 +1332,11 @@ int RunCommandLine(int count, LPWSTR* values) {
         reply.erase("ok");
         return reporter.Success(reply, JobText(reply["job"], true));
     }
-    return JobAction(arguments, reporter, node, command, id);
+    if (command == "wait") return WaitForJob(arguments, reporter, node, id, output);
+    if (command == "log") return FrameLog(arguments, reporter, node, id);
+    if (command == "output") return JobOutput(reporter, node, id);
+    if (command == "workers") return Workers(arguments, reporter, node, id);
+    return JobAction(arguments, reporter, node, command, id, output);
 }
 
 }  // namespace rm

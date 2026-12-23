@@ -1,121 +1,499 @@
 # 命令行指南
 
-适用于 RenderMesh 0.3.0。帮助文本使用简化技术英语。无参数启动桌面程序；有命令时执行操作并输出结果。`serve` 会持续运行节点。
+适用于 RenderMesh 0.3.0-nas.1。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。程序内的帮助（`help`）使用简化技术英语，内容与本手册一致。
+
+本手册的每段 PowerShell 示例都由 `native/test-cli-manual.py` 按顺序实际执行过。把示例里的路径、匹配 ID 和电脑名称换成自己的即可照抄。
+
+- [启动方式](#启动方式)
+- [流程一：无界面电脑首次配置](#流程一无界面电脑首次配置)
+- [流程二：NAS 模式，从提交到出图](#流程二nas-模式从提交到出图)
+- [流程三：批量提交一个文件夹](#流程三批量提交一个文件夹)
+- [流程四：排查失败帧](#流程四排查失败帧)
+- [命令参考](#命令参考)
+- [JSON 字段](#json-字段)
+- [退出码和常见错误](#退出码和常见错误)
 
 ## 启动方式
 
-在 PowerShell 中切换到程序目录：
+在 PowerShell 中切换到程序目录。先执行第一行，中文才能正确显示：
 
 ```powershell
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
 .\RenderMesh.exe help | Out-Host
 .\RenderMesh.exe help submit | Out-Host
 .\RenderMesh.exe version --json | Out-Host
 ```
 
-EXE 使用 Windows GUI 子系统。交互式 PowerShell 命令后接 `| Out-Host`，让控制台等待输出。脚本中可直接把输出交给 `ConvertFrom-Json`。在 cmd.exe 中使用 `start /wait RenderMesh.exe <command>`。
+EXE 使用 Windows GUI 子系统。PowerShell 命令后要接 `| Out-Host`、`| ConvertFrom-Json`，或把结果赋给变量，PowerShell 才会等它结束。在 cmd.exe 中使用 `start /wait RenderMesh.exe <command>`。
 
-`help`、`version` 和 `inspect` 无需已运行的节点。任务及状态命令需要本机桌面程序或 `serve` 正在运行。`inspect` 仍需要可用的 Blender。
+`help`、`version`、`inspect` 和 `serve` 可以单独运行。其余命令把操作交给本机正在运行的 RenderMesh：桌面程序或 `serve`，两者用同一套接口。
 
-## 通用参数
+### 所有命令都能用的选项
 
-| 参数 | 含义 |
-| --- | --- |
-| `--json` | 输出一行 JSON；`ok` 表示命令是否成功，失败时 `error` 给出原因 |
-| `--data-dir <folder>` | 指定数据目录，默认 `%LOCALAPPDATA%\RenderMesh` |
+| 选项 | 含义 | 默认值 |
+| --- | --- | --- |
+| `--json` | 只输出一行 JSON。`ok` 表示命令是否成功，失败时 `error` 给出原因 | 输出文字 |
+| `--data-dir <folder>` | 数据目录。命令和节点必须使用同一个目录 | 环境变量 `RENDERMESH_DATA_DIR`；没有设置时为 `%LOCALAPPDATA%\RenderMesh` |
+| `--port <port>` | 节点以 `serve --port` 启动、又没有保存过设置时，用它指定同一个端口 | 设置中的端口 |
 
-节点和控制命令必须使用同一个数据目录。CLI 从该目录读取本机控制凭证，不需要把凭证写入命令。
+命令从数据目录读取本机控制凭证，不需要写在命令里。
 
-## 完整流程
+## 流程一：无界面电脑首次配置
 
-先启动桌面程序并配置 Blender。下面示例提交帧 1–120 的工程：
+适合机房里只负责渲染的电脑。先安装好 Blender，再把 `RenderMesh.exe` 放到固定文件夹。
 
-```powershell
-$inspection = .\RenderMesh.exe inspect "D:\Projects\shot.blend" --json | ConvertFrom-Json
-if (-not $inspection.ok) { throw $inspection.error }
-
-$submission = .\RenderMesh.exe submit "D:\Projects\shot.blend" --name shot010 --wait --json | ConvertFrom-Json
-if (-not $submission.ok) { throw $submission.error }
-$jobId = $submission.job.id
-
-.\RenderMesh.exe test $jobId --frames 1-120 --step 1 --package 5 --test-frames 1,60,120 --json | Out-Host
-.\RenderMesh.exe job $jobId --json | Out-Host
-```
-
-`submit --wait` 等待工程同步，不等待渲染。`test` 发起测试后返回。重复查询 `job`，直到其 `job.stage` 为 `test_completed`。检查测试图后再运行：
+启动节点。它在后台持续运行，不显示窗口：
 
 ```powershell
-.\RenderMesh.exe start $jobId --json | Out-Host
-.\RenderMesh.exe job $jobId --json | Out-Host
+Start-Process .\RenderMesh.exe -ArgumentList 'serve'
+Start-Sleep -Seconds 5
 ```
 
-等待 `job.stage` 为 `completed`，再使用输出。命令返回 `ok: true` 只表示该次操作成功，不能用来判断全部帧已完成。
+一条命令写好全部设置。`--matching-id` 要和其他电脑一致：
 
-## 命令
+```powershell
+.\RenderMesh.exe settings set --name RENDER-01 --blender "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" --matching-id 246810 --idle 300 --share on | Out-Host
+```
 
-| 命令 | 用途 |
-| --- | --- |
-| `help [command]` | 显示总帮助或单个命令的帮助 |
-| `version` | 显示程序版本 |
-| `status` | 显示本机和其他节点状态 |
-| `jobs` | 列出任务，新任务在前 |
-| `job <job-id>` | 显示单个任务及每帧状态 |
-| `inspect <project>` | 检查工程及素材，不创建任务 |
-| `submit <project>` | 检查、建立工程副本并创建任务 |
-| `test <job-id>` | 设置帧范围并启动测试帧；用于 `ready` 状态 |
-| `start <job-id>` | 启动完整范围；用于 `test_completed` 状态 |
-| `stop <job-id>` | 停止后续帧，保留已完成结果 |
-| `resume <job-id>` | 恢复已停止的帧 |
-| `retry <job-id>` | 重试失败帧 |
-| `delete <job-id>` | 删除任务和托管副本，保留源工程及工程输出目录中的结果 |
-| `serve` | 无窗口运行节点，Ctrl+C 停止 |
+选择公司的 NAS 共享库。先检查能否读写，再切换：
 
-### 检查和提交
+```powershell
+.\RenderMesh.exe storage check "\\nas\media\RenderMesh" | Out-Host
+.\RenderMesh.exe storage nas "\\nas\media\RenderMesh" | Out-Host
+```
+
+不用 NAS 时跳过上一步，保持本地模式即可。最后确认设置，并看看能否发现其他电脑：
+
+```powershell
+.\RenderMesh.exe settings | Out-Host
+.\RenderMesh.exe peers | Out-Host
+```
+
+要让它在开机后自动运行，用 Windows 任务计划程序新建一个任务，操作填 `RenderMesh.exe`，参数填 `serve`。任务要用能访问 NAS 的 Windows 账号运行。`settings set --auto-start on` 启动的是桌面程序，只在用户登录后生效。
+
+## 流程二：NAS 模式，从提交到出图
+
+提交工程，等各台电脑确认能读到它，记下任务 ID：
+
+<!-- check: wait-for-peer -->
+```powershell
+$submitted = .\RenderMesh.exe submit "\\nas\media\Projects\shot010\shot.blend" --name shot010 --wait --json | ConvertFrom-Json
+if (-not $submitted.ok) { throw $submitted.error }
+$jobId = $submitted.job.id
+```
+
+渲染测试帧。`--output` 指定这个任务的成片放在哪里，程序会在里面新建一个任务文件夹；不写就用默认位置：
+
+```powershell
+.\RenderMesh.exe test $jobId --frames 1-12 --package 4 --test-frames 1,12 --output "\\nas\media\Renders" --wait | Out-Host
+.\RenderMesh.exe output $jobId | Out-Host
+```
+
+看过测试图后渲染全部帧，等到完成：
+
+```powershell
+.\RenderMesh.exe start $jobId --wait | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "渲染没有完成，见流程四" }
+.\RenderMesh.exe output $jobId | Out-Host
+```
+
+本地模式的步骤完全相同，只是不写 `--output`：成片写到工程自己设置的输出位置。
+
+## 流程三：批量提交一个文件夹
+
+逐个提交，测试帧成功的才开始正式渲染。任务会排队，不必等前一个完成：
+
+```powershell
+foreach ($file in Get-ChildItem "\\nas\media\Projects\batch" -Filter *.blend) {
+    $job = .\RenderMesh.exe submit $file.FullName --wait --json | ConvertFrom-Json
+    if (-not $job.ok) { Write-Warning "$($file.Name): $($job.error)"; continue }
+    $test = .\RenderMesh.exe test $job.job.id --wait --timeout 1800 --json | ConvertFrom-Json
+    if (-not $test.ok) { Write-Warning "$($file.Name): $($test.error)"; continue }
+    $start = .\RenderMesh.exe start $job.job.id --json | ConvertFrom-Json
+    "$($file.Name) -> $($start.job.id) $($start.job.stage)"
+}
+```
+
+等全部任务结束，再列出结果：
+
+```powershell
+$jobs = (.\RenderMesh.exe jobs --json | ConvertFrom-Json).jobs
+foreach ($job in $jobs | Where-Object stage -eq 'rendering') { .\RenderMesh.exe wait $job.id | Out-Host }
+(.\RenderMesh.exe jobs --json | ConvertFrom-Json).jobs | Format-Table name, stage, frames_completed, frames_failed | Out-Host
+```
+
+## 流程四：排查失败帧
+
+列出失败帧和原因，再看其中一帧的 Blender 日志：
+
+<!-- check: failed-job -->
+```powershell
+$job = (.\RenderMesh.exe job $jobId --json | ConvertFrom-Json).job
+$failed = @($job.frames | Where-Object state -eq 'failed')
+$failed | Format-Table frame, node, error -Wrap | Out-Host
+.\RenderMesh.exe log $jobId --frame $failed[0].frame --tail 40 | Out-Host
+```
+
+修好原因后，先重试一帧，确认没问题再重试其余的：
+
+<!-- check: repair-job -->
+```powershell
+.\RenderMesh.exe retry $jobId --frame $failed[0].frame --wait | Out-Host
+.\RenderMesh.exe retry $jobId --wait | Out-Host
+```
+
+如果只在某一台电脑上失败，用 `workers` 把它移出这个任务，再重试。
+
+## 命令参考
+
+方括号里的是可选项，`|` 表示二选一。
+
+### inspect：检查工程
 
 ```text
 inspect <project> [--ignore-warnings]
+```
+
+读取工程并检查外部素材，不创建任务，也不改动工程。不需要节点运行。退出码 0 表示可以提交。
+
+| 参数 | 含义 | 默认值 |
+| --- | --- | --- |
+| `--ignore-warnings` | 接受缺失或无法打包的素材。不会补齐缺失的文件 | 有警告时失败 |
+
+```powershell
+.\RenderMesh.exe inspect "D:\Projects\shot.blend" | Out-Host
+```
+
+### submit：提交工程
+
+```text
 submit <project> [--name <name>] [--ignore-warnings] [--wait]
 ```
 
-- 默认任务名称为工程文件名。
-- `--ignore-warnings` 接受预检警告。它不会补齐缺失文件。
-- `--wait` 等待参与电脑的工程同步完成。
-- `submit` 的成功 JSON 含 `job` 和 `report`，任务 ID 位于 `job.id`。
-- `job` 的成功 JSON 含 `job`；`jobs` 的成功 JSON 含 `jobs` 数组。
+检查工程、保存一份提交时的版本并创建任务。NAS 模式下这一份存在共享库里，已经在 NAS 上的素材原地使用，只有本机硬盘上的素材会复制过去；本地模式下工程会传到每台参与的电脑。
 
-### 测试参数
+| 参数 | 含义 | 默认值 |
+| --- | --- | --- |
+| `--name <name>` | 任务名称 | 工程文件名 |
+| `--ignore-warnings` | 有缺失素材也创建任务 | 有警告时失败 |
+| `--wait` | 等参与的电脑全部就绪 | 创建后立即返回 |
+
+```powershell
+$second = (.\RenderMesh.exe submit "D:\Projects\shot.blend" --name shot020 --wait --json | ConvertFrom-Json).job.id
+```
+
+### workers：参与渲染的电脑
 
 ```text
-test <job-id> [--frames <first>-<last>] [--step <n>]
-             [--package <n>] [--test-frames <list>]
+workers <job-id> [--add <list>] [--remove <list>] [--retry <list>]
 ```
 
-帧范围和步长默认使用工程设置。每包 1–20 帧，默认 5。测试帧默认取第一帧，也可使用 `1,50,100` 或 `1-3`。
+不带选项时列出每台电脑、状态，以及不能参与的原因。列表用逗号分隔，可以写电脑名称或节点 ID；名称重复时要写节点 ID。已完成的任务不能修改。
 
-### 无窗口节点
+| 参数 | 含义 |
+| --- | --- |
+| `--add <list>` | 让这些电脑参与 |
+| `--remove <list>` | 不再给这些电脑派新的帧；正在渲染的当前帧会完成 |
+| `--retry <list>` | 失败后重新检查或同步 |
 
 ```powershell
-.\RenderMesh.exe serve --data-dir "D:\RenderMeshNode" --port 8391 | Out-Host
+.\RenderMesh.exe workers $second | Out-Host
+.\RenderMesh.exe workers $second --remove RENDER-02 | Out-Host
+.\RenderMesh.exe workers $second --add RENDER-02 | Out-Host
+.\RenderMesh.exe wait $second | Out-Host
 ```
 
-在另一个 PowerShell 窗口使用：
+### priority：优先级
+
+```text
+priority <job-id> high|normal
+```
+
+优先的任务先分到电脑。正在渲染的帧不受影响。新任务默认是 `normal`。
 
 ```powershell
-.\RenderMesh.exe status --data-dir "D:\RenderMeshNode" --json | Out-Host
+.\RenderMesh.exe priority $second high | Out-Host
 ```
 
-同一数据目录同时只能有一个 RenderMesh 实例。`serve` 使用该目录的现有配置；共享默认关闭。需要接收远端任务时，先用桌面设置完成 Blender、匹配 ID 和共享配置，再退出桌面并运行 `serve`。
+### test：测试帧
 
-## 状态和退出码
+```text
+test <job-id> [--frames <first>-<last>] [--step <n>] [--package <n>]
+              [--test-frames <list>] [--output <folder>] [--wait] [--timeout <seconds>]
+```
 
-主要流程为：
+设置帧范围并渲染测试帧。任务处于 `ready` 时使用。
+
+| 参数 | 含义 | 默认值 |
+| --- | --- | --- |
+| `--frames <first>-<last>` | 帧范围，不能超出工程的范围 | 工程的帧范围 |
+| `--step <n>` | 每隔几帧渲染一帧 | 工程的步长 |
+| `--package <n>` | 一次派给一台电脑的帧数，1–20。同一包只打开一次工程，数值大一些可以减少从 NAS 读取的次数 | 5 |
+| `--test-frames <list>` | 先渲染的帧，例如 `1,50,100` 或 `1-3` | 第一帧 |
+| `--output <folder>` | 仅 NAS 模式。成片放在这个文件夹里新建的任务文件夹中 | `storage` 里的默认输出位置 |
+| `--wait` | 等测试帧渲染完。有测试帧失败时退出码为 1 | 立即返回 |
+| `--timeout <seconds>` | 最多等多久。超时后任务继续 | 不限时间 |
+
+```powershell
+.\RenderMesh.exe test $second --frames 1-12 --step 1 --test-frames 1 --wait --timeout 900 | Out-Host
+```
+
+### start、stop、resume：开始、停止、恢复
+
+```text
+start <job-id> [--wait] [--timeout <seconds>]
+stop <job-id>
+resume <job-id> [--wait] [--timeout <seconds>]
+```
+
+`start` 在任务处于 `test_completed` 时渲染全部帧。`stop` 等正在渲染的那一帧完成后停止，已完成的帧保留。`resume` 渲染被停止的帧。`--wait` 等到任务结束，全部完成时退出码为 0。
+
+NAS 模式下，如果原工程在提交后又保存过，`start` 会给出 `notice` 提示；任务仍渲染提交时的版本。
+
+```powershell
+.\RenderMesh.exe start $second | Out-Host
+.\RenderMesh.exe stop $second | Out-Host
+.\RenderMesh.exe resume $second --wait | Out-Host
+```
+
+### wait：等待
+
+```text
+wait <job-id> [--timeout <seconds>]
+```
+
+任务处于 `uploading`、`testing` 或 `rendering` 时等待。最后停在 `ready`、`test_completed` 或 `completed` 时退出码为 0；停在 `upload_failed`、`test_failed`、`failed` 或 `stopped`，或者超时，退出码为 1。`--timeout` 默认不限时间。
+
+```powershell
+.\RenderMesh.exe wait $second --timeout 600 --json | Out-Host
+```
+
+### jobs、job、log、output：查看任务
+
+```text
+jobs
+job <job-id>
+log <job-id> --frame <n> [--tail <lines>]
+output <job-id>
+```
+
+`jobs` 列出全部任务，新的在前。`job` 显示一个任务和每一帧的状态。`log` 显示一帧的 Blender 日志，渲染过程中也能看，`--tail` 只看最后几行。`output` 显示输出文件夹和每个已完成帧的文件，包括合成器 File Output 节点的输出。
+
+```powershell
+.\RenderMesh.exe jobs | Out-Host
+.\RenderMesh.exe job $second | Out-Host
+.\RenderMesh.exe log $second --frame 1 --tail 20 | Out-Host
+.\RenderMesh.exe output $second --json | Out-Host
+```
+
+### retry：重试失败帧
+
+```text
+retry <job-id> [--frame <n>] [--wait] [--timeout <seconds>]
+```
+
+重新渲染全部失败帧，或只重试一帧。`--frame` 和 `--wait` 一起用时，退出码只看这一帧的结果。示例见[流程四](#流程四排查失败帧)。
+
+### save、delete：另存和删除
+
+```text
+save <job-id> <folder>
+delete <job-id>
+```
+
+`save` 把已完成任务的成片复制到指定文件夹里新建的任务文件夹，原来的成片不动。`delete` 停止任务，删除任务记录和程序保存的工程副本；原工程、素材和成片都保留。
+
+```powershell
+.\RenderMesh.exe save $second "D:\Deliveries" | Out-Host
+.\RenderMesh.exe delete $second | Out-Host
+```
+
+### serve：无窗口运行
+
+```text
+serve [--port <port>]
+```
+
+持续运行节点，Ctrl+C 停止。同一个数据目录同时只能有一个 RenderMesh。`--port` 默认使用设置中的端口，首次运行是 8391。示例见[流程一](#流程一无界面电脑首次配置)。
+
+### status、peers：本机和其他电脑
+
+```text
+status
+peers
+peers connect <address>:<port>
+```
+
+`status` 显示本机和其他电脑的状态。`peers` 只列其他电脑。自动发现不了时用 `peers connect` 按 IPv4 地址连接，双方匹配 ID 要一致，默认端口是 8391。文字输出不显示匹配 ID。
+
+```powershell
+.\RenderMesh.exe status | Out-Host
+.\RenderMesh.exe peers connect 192.168.1.20:8391 | Out-Host
+.\RenderMesh.exe peers --json | Out-Host
+```
+
+### settings：设置
+
+```text
+settings [--show-matching-id]
+settings set [<options>]
+```
+
+查看或修改本机设置，校验规则与桌面设置页相同。一次可以改多项；有一项不合格就全部不改。桌面窗口开着时会立刻显示新值。
+
+| 选项 | 含义 | 首次运行的值 |
+| --- | --- | --- |
+| `--name <name>` | 其他电脑看到的名称 | Windows 电脑名 |
+| `--share on\|off` | 是否为其他电脑渲染 | `off` |
+| `--idle <seconds>` | 键盘鼠标闲置多久后才接单，1–86400 | 180 |
+| `--matching-id <id>\|new` | 6 位匹配 ID；`new` 随机生成并显示。修改后要在每台电脑上改成同一个 | 随机生成 |
+| `--blender <path>` | 当前软件配置使用的 `blender.exe` | 自动查找 |
+| `--auto-start on\|off` | 登录 Windows 时启动桌面程序 | `off` |
+| `--silent-start on\|off` | 自动启动时只显示在通知区域，需要先开启 `--auto-start` | `off` |
+
+匹配 ID 默认只显示“已设置”，加 `--show-matching-id` 才显示内容。
+
+```powershell
+.\RenderMesh.exe settings set --idle 600 --auto-start off | Out-Host
+.\RenderMesh.exe settings --show-matching-id --json | Out-Host
+```
+
+### profiles：渲染软件配置
+
+```text
+profiles
+profiles add --name <name> --path <blender.exe>
+profiles edit <id> [--name <name>] [--path <blender.exe>]
+profiles use <id>
+profiles delete <id>
+```
+
+一台电脑装了多个 Blender 时使用。新任务用当前配置，前面标 `*`。`add` 会把新配置设为当前配置。至少要保留一个配置。首次运行自带的配置 ID 是 `default-blender`。
+
+```powershell
+$added = .\RenderMesh.exe profiles add --name "Blender 5.2" --path "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" --json | ConvertFrom-Json
+.\RenderMesh.exe profiles edit $added.id --name "Blender 5.2 LTS" | Out-Host
+.\RenderMesh.exe profiles use default-blender | Out-Host
+.\RenderMesh.exe profiles delete $added.id | Out-Host
+.\RenderMesh.exe profiles | Out-Host
+```
+
+### storage：存储位置
+
+```text
+storage
+storage nas <folder>
+storage local
+storage output [<folder>]
+storage check [<folder>]
+storage move <folder>
+```
+
+| 子命令 | 作用 |
+| --- | --- |
+| 不带子命令 | 显示当前模式、共享库状态、剩余空间和默认输出位置 |
+| `nas <folder>` | 使用 NAS 上的文件夹作为共享库。公司里每台电脑选同一个。可以写盘符或 `\\服务器\共享\文件夹`；文件夹里已有其他内容时，使用其中的 `RenderMesh` 子文件夹 |
+| `local` | 切换到本地模式。NAS 上的任务和成片保留 |
+| `output [<folder>]` | 新任务的默认输出位置，必须在 NAS 上。不写文件夹则恢复为共享库的 `outputs` |
+| `check [<folder>]` | 立即检查共享库的连接、读写权限和剩余空间，并列出用过它的电脑。写了文件夹就检查那个文件夹，不改设置 |
+| `move <folder>` | 把本机的工程存储移到一个空文件夹。移动期间节点会停止。NAS 模式下里面只有日志和很小的控制文件 |
+
+```powershell
+.\RenderMesh.exe storage | Out-Host
+.\RenderMesh.exe storage check --json | Out-Host
+.\RenderMesh.exe storage output "\\nas\media\Renders" | Out-Host
+.\RenderMesh.exe storage output | Out-Host
+New-Item -ItemType Directory -Force "D:\RenderMeshStorage" | Out-Null
+.\RenderMesh.exe storage move "D:\RenderMeshStorage" | Out-Host
+.\RenderMesh.exe storage local | Out-Host
+.\RenderMesh.exe storage nas "\\nas\media\RenderMesh" | Out-Host
+```
+
+### contributions：本机贡献
+
+```text
+contributions
+contributions clear <package-id>|all
+```
+
+列出本机为其他电脑渲染的任务包，或清理记录。清理不会删除成片。
+
+```powershell
+.\RenderMesh.exe contributions | Out-Host
+.\RenderMesh.exe contributions clear all | Out-Host
+```
+
+### update：局域网更新
+
+```text
+update
+update install
+```
+
+`update` 在同组电脑上查找更新的版本。`update install` 下载、校验、替换程序并按原来的方式重新启动，数据目录和 `serve` 方式不变；新版本启动失败会自动换回旧版本。安装前先让本机的渲染停下来。
+
+带后缀的版本（例如 `0.3.0-nas.1`）不参与局域网更新，要手动替换程序文件。
+
+```powershell
+.\RenderMesh.exe update | Out-Host
+.\RenderMesh.exe update install | Out-Host
+```
+
+## JSON 字段
+
+成功时每个命令都有 `"ok": true`。失败时 `"ok": false`，并有 `error`（原因）和 `exit_code`。以后的版本可能增加字段，脚本应忽略不认识的字段。时间都是 Unix 毫秒，0 表示没有。
+
+| 命令 | 主要字段 |
+| --- | --- |
+| `version` | `version` |
+| `inspect` | `pass`、`frame_start`、`frame_end`、`frame_step`、`render_engine`、`version`（Blender 版本）、`missing`、`unpacked`、`warnings`、`can_ignore_asset_warnings`、`summary` |
+| `submit` | `job`、`report`（同 `inspect`） |
+| `jobs` | `jobs`：`job` 对象数组 |
+| `job` | `job`，另有 `job.frames` |
+| `test`、`start`、`stop`、`resume`、`retry`、`priority`、`save` | `job`；`start` 可能有 `notice` |
+| `wait` 及 `--wait` | `job`；`retry --frame --wait` 另有 `frame` |
+| `log` | `frame`、`state`、`node`、`error`、`output`、`log_file`、`log` |
+| `output` | `job_id`、`stage`、`output_directory`、`frames`：`frame`、`output`、`artifacts` |
+| `workers` | `workers`：`node_id`、`name`、`selected`、`state`、`detail` |
+| `delete` | `deleted` |
+| `status` | `node`、`peers` |
+| `peers` | `peers`；`connect` 返回 `message` |
+| `settings` | `settings`：`name`、`share`、`idle_after_seconds`、`matching_id_set`、`pairing_pending`、`blender_path`、`active_profile`、`auto_start`、`silent_auto_start`、`project_storage`、`storage_mode`、`http_port`、`discovery_port`；加 `--show-matching-id` 时有 `matching_id` |
+| `profiles` | `profiles`：`id`、`name`、`software`、`path`、`active`；`add` 等操作另有 `id` |
+| `storage` | `storage_mode`（`nas` 或 `local`）、`library`：`path`、`id`、`state`、`message`、`free_bytes`、`default_output` |
+| `storage check` | `path`、`library_id`、`free_bytes`、`computers`：`node_id`、`name`、`version`、`seen_at` |
+| `storage move` | `project_storage`、`message` |
+| `contributions` | `contributions`：`package_id`、`job_id`、`job_name`、`origin`、`frames`、`completed_frames`、`state`、`error`、`started_at`、`ended_at` |
+| `update` | `current_version`、`available`、`version`、`from`、`size`；安装后有 `installed` |
+
+`status --json` 的 `node.matching_id` 为兼容已有脚本而保留明文，转发输出前先去掉它。
+
+### job 对象
+
+| 字段 | 含义 |
+| --- | --- |
+| `id`、`name`、`stage`、`priority` | 任务 ID、名称、状态、优先级（0 普通，100 优先） |
+| `storage` | `nas` 或 `local` |
+| `source`、`project_file` | 原工程；实际渲染的那一份 |
+| `output_directory` | 输出文件夹 |
+| `frame_first`、`frame_last`、`package_size`、`test_frames` | 帧范围、每包帧数、测试帧 |
+| `frames_total`、`frames_completed`、`frames_failed`、`frames_active`、`frames_stopped` | 各状态的帧数 |
+| `render_engine`、`version`、`output_format` | 渲染引擎、Blender 版本、输出格式 |
+| `created_at`、`finished_at` | 创建和结束时间 |
+| `transfers` | 参与的电脑：`node_id`、`node_name`、`state`、`error` |
+| `frames` | 只在 `job` 命令里：`frame`、`state`、`node`、`error`、`started_at`、`ended_at`、`output`、`artifacts` |
+
+### 任务和帧状态
 
 ```text
 uploading → ready → testing → test_completed → rendering → completed
 ```
 
-同步、测试或渲染出错时，分别可进入 `upload_failed`、`test_failed`、`failed`。停止后进入 `stopped`。
+出错时进入 `upload_failed`、`test_failed` 或 `failed`，停止后进入 `stopped`。帧状态有 `pending`、`dispatching`、`queued`、`rendering`、`completed`、`failed` 和 `stopped`。
 
-帧状态包括 `pending`、`dispatching`、`queued`、`rendering`、`completed`、`failed` 和 `stopped`。
+NAS 断开时任务保持原来的状态，帧停在 `pending`，恢复后自动继续；用 `storage` 查看共享库是否在线。
+
+## 退出码和常见错误
 
 | 退出码 | 含义 |
 | --- | --- |
@@ -124,4 +502,20 @@ uploading → ready → testing → test_completed → rendering → completed
 | 2 | 命令或参数错误 |
 | 3 | 无法连接本机 RenderMesh 节点 |
 
-本机控制接口只接受回环地址并检查本机凭证。不要把 `config.json` 放进脚本仓库。网络权限边界见 [安全说明](SECURITY.md)。
+没有 `--wait` 时，退出码 0 只表示操作已接受，不表示渲染已完成。
+
+| 现象 | 处理 |
+| --- | --- |
+| 退出码 3 | 先打开桌面程序或运行 `serve`；确认 `--data-dir` 和 `--port` 与节点一致 |
+| 没有任何输出，命令立即返回 | 在 PowerShell 命令后加 `\| Out-Host` |
+| 中文显示为乱码 | 先执行 `[Console]::OutputEncoding = [Text.UTF8Encoding]::new()` |
+| `工程尚未在所有参与电脑上传完成` | 用 `wait` 等到 `ready`；某台电脑一直失败时用 `workers --remove` 移出 |
+| `只有测试完成的任务才能开始全速渲染` | 先执行 `test --wait` |
+| `手动帧范围不能超出工程检测范围` | 在 Blender 里改帧范围，保存后重新提交 |
+| `所选位置在本机硬盘上，其他电脑读不到` | NAS 共享库和输出位置要选 NAS 上的文件夹 |
+| `Windows 还没有登录这台 NAS` | 在资源管理器里打开该共享并登录，勾选记住凭据；`serve` 要用同一个 Windows 账号运行 |
+| `素材在提交后被修改` | 有人改了 NAS 上的素材，任务停下以免前后帧不一致。放回原文件后 `retry`，或重新提交 |
+| `Blender 版本不一致` | 给那台电脑装上相同主、次版本的 Blender，或用 `workers --remove` 移出 |
+| `本机正在渲染`（更新时） | 等当前任务包完成，或先 `stop` 任务 |
+
+控制接口只接受本机回环地址，并检查数据目录里的凭证。不要把 `config.json` 放进脚本仓库。网络权限边界见[安全说明](SECURITY.md)。

@@ -1887,7 +1887,9 @@ json JobJson(const RenderJob& job, bool withFrames) {
         {"transfers", std::move(transfers)},
         {"storage", job.Library() ? "nas" : "local"},
         {"project_file", WideToUtf8(job.preparedProject.wstring())},
-        {"output_directory", WideToUtf8(job.outputDirectory.wstring())},
+        {"output_directory", WideToUtf8((job.Library() ? job.outputDirectory
+            : job.primaryOutputs.empty() ? fs::path{}
+            : job.primaryOutputs.begin()->second.parent_path()).wstring())},
     };
     if (withFrames) {
         json frames = json::array();
@@ -1898,6 +1900,12 @@ json JobJson(const RenderJob& job, bool withFrames) {
                 {"started_at", UnixMilliseconds(frame.startedAt)},
                 {"ended_at", UnixMilliseconds(frame.endedAt)},
                 {"output", WideToUtf8(frame.output.wstring())},
+                {"artifacts", [&] {
+                    json paths = json::array();
+                    for (const auto& [logical, path] : frame.artifacts)
+                        if (logical != "primary") paths.push_back(WideToUtf8(path.wstring()));
+                    return paths;
+                }()},
             });
         value["frames"] = std::move(frames);
     }
@@ -1910,6 +1918,22 @@ bool PeerAcceptsJob(const RenderJob& job, const Peer& peer) {
     if (job.Library()) return peer.libraryReady && peer.libraryId == job.libraryId;
     return peer.supportsProjectCache &&
         (!job.projectBundle || PeerSupportsProjectBundle(peer));
+}
+
+std::wstring PeerJobProblem(const RenderJob& job, const Peer& peer) {
+    if (!peer.trusted) return L"该电脑的匹配 ID 不同";
+    if (!peer.shareEnabled) return L"该电脑未开启算力共享";
+    if (!peer.rendererReady) return L"该电脑未检测到可用的 Blender";
+    if (PeerAcceptsJob(job, peer)) return {};
+    if (job.Library()) {
+        if (peer.libraryId.empty())
+            return L"该电脑没有使用 NAS 模式，或 RenderMesh 版本不支持 NAS 模式";
+        return peer.libraryId != job.libraryId ? L"该电脑连接的是另一个 NAS 共享库"
+                                               : L"该电脑暂时连接不上 NAS 共享库";
+    }
+    if (!peer.libraryId.empty()) return L"该电脑使用公司 NAS 模式，不接收工程副本";
+    if (!peer.supportsProjectCache) return L"该电脑版本过旧，不支持工程缓存";
+    return L"该工程包含 tex 文件夹；请先把该电脑更新到 RenderMesh 0.2.29 或更高版本";
 }
 
 std::wstring LocalEndpointSummary(int port) {
@@ -2046,6 +2070,12 @@ struct NodeApp::Impl {
     std::vector<PendingCleanup> pendingCleanups;
     std::mutex callbackMutex;
     std::function<void()> changed;
+    HostHooks hooks;
+
+    HostHooks Hooks() {
+        std::scoped_lock lock(callbackMutex);
+        return hooks;
+    }
     mutable std::mutex manualStatusMutex;
     std::wstring manualStatus;
     std::mutex workMutex;
@@ -3407,10 +3437,330 @@ struct NodeApp::Impl {
                 : mode == "output" ? owner->SetDefaultOutput(folder, message) : false;
             if (!ok)
                 return failure(response, message.empty() ? L"未知的存储操作" : message);
+            if (const HostHooks host = Hooks(); host.settingsChanged) host.settingsChanged();
             const Config config = owner->GetConfig();
             reply(response, {{"ok", true},
                              {"storage_mode", config.UsesLibrary() ? "nas" : "local"},
                              {"library", libraryJson(config)}});
+        });
+        // Tests the active library, or a folder before it is selected.
+        server.Post("/v5/local/storage-check", [=, this](const http::Request& request,
+                                                           http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            const std::string folder = body.is_object() ? body.value("folder", "") : "";
+            const Config config = owner->GetConfig();
+            std::wstring error;
+            if (!folder.empty()) {
+                LibraryFolderCheck check;
+                if (!CheckLibraryFolder(Utf8ToWide(folder), check, error))
+                    return failure(response, error);
+                return reply(response, {
+                    {"ok", true}, {"path", WideToUtf8(check.path.wstring())},
+                    {"library_id", check.libraryId}, {"free_bytes", check.freeBytes}});
+            }
+            if (!config.UsesLibrary())
+                return failure(response, L"当前是本地模式，没有 NAS 共享库。检查某个文件夹时请写上路径");
+            const SharedLibrary library =
+                LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+            const LibraryStatus status = ProbeLibrary(library);
+            if (!status.Online()) return failure(response, status.message);
+            if (!WriteLibraryNodeRecord(library, config.nodeId, config.nodeName, error))
+                return failure(response, L"NAS 共享库不能写入：" + error);
+            WakeLibrary(false);
+            json computers = json::array();
+            for (const auto& row : ReadLibraryNodeRecords(library))
+                computers.push_back({{"node_id", row.nodeId}, {"name", row.name},
+                                     {"version", row.version}, {"seen_at", row.seenAt}});
+            reply(response, {{"ok", true}, {"path", WideToUtf8(library.root.wstring())},
+                             {"library_id", library.id}, {"free_bytes", status.freeBytes},
+                             {"computers", std::move(computers)}});
+        });
+        // Settings use the same validation as the settings page.
+        auto settingsJson = [](const Config& config, bool showMatchingId) {
+            const fs::path renderer = BlenderRenderAdapter().LocateExecutable(config);
+            const RenderSoftwareProfile* profile =
+                FindRenderSoftwareProfile(config, config.lastRenderSoftwareProfileId);
+            json value = {
+                {"name", config.nodeName}, {"share", config.shareEnabled},
+                {"idle_after_seconds", config.idleAfterSeconds},
+                {"matching_id_set", IsInviteCode(config.inviteCode)},
+                {"pairing_pending", config.pairingPending},
+                {"blender_path", WideToUtf8(renderer.wstring())},
+                {"active_profile", profile ? profile->id : std::string{}},
+                {"auto_start", config.autoStart},
+                {"silent_auto_start", config.silentAutoStart},
+                {"project_storage", WideToUtf8(config.projectStoragePath.wstring())},
+                {"storage_mode", config.UsesLibrary() ? "nas" : "local"},
+                {"http_port", config.httpPort}, {"discovery_port", config.discoveryPort},
+            };
+            if (showMatchingId) value["matching_id"] = config.inviteCode;
+            return value;
+        };
+        auto profilesJson = [](const Config& config) {
+            json rows = json::array();
+            for (const auto& profile : config.renderSoftwareProfiles)
+                rows.push_back({{"id", profile.id}, {"name", profile.name},
+                                {"software", profile.renderSoftware},
+                                {"path", WideToUtf8(profile.installPath.wstring())},
+                                {"active", profile.id == config.lastRenderSoftwareProfileId}});
+            return rows;
+        };
+        auto applySettings = [this](Config config, std::wstring& error) {
+            const HostHooks host = Hooks();
+            const bool ok = host.applySettings ? host.applySettings(std::move(config), error)
+                                               : owner->UpdateConfig(std::move(config), error);
+            if (ok && host.settingsChanged) host.settingsChanged();
+            return ok;
+        };
+        server.Get("/v5/local/settings", [=, this](const http::Request& request,
+                                                     http::Response& response) {
+            if (!localControl(request, response)) return;
+            const Config config = owner->GetConfig();
+            reply(response, {{"ok", true},
+                             {"settings", settingsJson(config, request.has_param("matching_id"))},
+                             {"profiles", profilesJson(config)}});
+        });
+        server.Post("/v5/local/settings", [=, this](const http::Request& request,
+                                                      http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            if (!body.is_object()) return failure(response, L"请求无效", 422);
+            try {
+                Config config = owner->GetConfig();
+                std::wstring error;
+                config.nodeName = body.value("name", config.nodeName);
+                config.shareEnabled = body.value("share", config.shareEnabled);
+                config.idleAfterSeconds =
+                    body.value("idle_after_seconds", config.idleAfterSeconds);
+                config.autoStart = body.value("auto_start", config.autoStart);
+                config.silentAutoStart = body.value(
+                    "silent_auto_start", config.autoStart && config.silentAutoStart);
+                if (config.silentAutoStart && !config.autoStart)
+                    return failure(response, L"静默启动需要先开启开机启动");
+                const std::string matchingId = body.value("matching_id", "");
+                if (matchingId == "new") config.inviteCode = NewInviteCode();
+                else if (!matchingId.empty()) config.inviteCode = matchingId;
+                if (!IsInviteCode(config.inviteCode))
+                    return failure(response, L"匹配 ID 必须是 6 位数字");
+                if (config.idleAfterSeconds < 1 || config.idleAfterSeconds > 86400)
+                    return failure(response, L"空闲时间必须在 1 到 86400 秒之间");
+                if (config.nodeName.empty())
+                    return failure(response, L"电脑名称不能为空");
+                const std::string blender = body.value("blender_path", "");
+                if (!blender.empty() && !BlenderRenderAdapter().ConfigureExecutable(
+                                            config, Utf8ToWide(blender), error))
+                    return failure(response, error);
+                if (!applySettings(std::move(config), error)) return failure(response, error);
+                reply(response, {{"ok", true},
+                                 {"settings", settingsJson(owner->GetConfig(),
+                                                           matchingId == "new")}});
+            } catch (const json::exception&) {
+                failure(response, L"设置值的类型不正确", 422);
+            }
+        });
+        server.Post("/v5/local/profiles", [=, this](const http::Request& request,
+                                                      http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            if (!body.is_object()) return failure(response, L"请求无效", 422);
+            const std::string action = body.value("action", "");
+            std::string id = body.value("id", "");
+            Config config = owner->GetConfig();
+            const std::string active = config.lastRenderSoftwareProfileId;
+            std::wstring error;
+            auto selected = std::find_if(
+                config.renderSoftwareProfiles.begin(), config.renderSoftwareProfiles.end(),
+                [&](const RenderSoftwareProfile& value) { return value.id == id; });
+            if (action != "add" && selected == config.renderSoftwareProfiles.end())
+                return failure(response, L"没有这个渲染软件配置：" + Utf8ToWide(id), 404);
+            if (action == "add" || action == "edit") {
+                if (action == "add") {
+                    id = NewRandomHex(8);
+                    config.renderSoftwareProfiles.push_back({id, "", "Windows", "Blender", {}});
+                    selected = std::prev(config.renderSoftwareProfiles.end());
+                }
+                selected->name = body.value("name", selected->name);
+                if (selected->name.empty())
+                    return failure(response, L"配置名称不能为空");
+                const std::string path = body.value(
+                    "path", WideToUtf8(selected->installPath.wstring()));
+                // ConfigureExecutable validates and stores the active profile.
+                config.lastRenderSoftwareProfileId = id;
+                if (!BlenderRenderAdapter().ConfigureExecutable(config, Utf8ToWide(path), error))
+                    return failure(response, error);
+                if (action == "edit") config.lastRenderSoftwareProfileId = active;
+            } else if (action == "use") {
+                config.lastRenderSoftwareProfileId = id;
+            } else if (action == "delete") {
+                std::wstring removedName;
+                if (!RemoveRenderSoftwareProfile(config, id, removedName, error))
+                    return failure(response, error);
+                if (active != id) config.lastRenderSoftwareProfileId = active;
+            } else {
+                return failure(response, L"未知操作：" + Utf8ToWide(action), 422);
+            }
+            if (!applySettings(std::move(config), error)) return failure(response, error);
+            reply(response, {{"ok", true}, {"id", id},
+                             {"profiles", profilesJson(owner->GetConfig())}});
+        });
+        server.Post("/v5/local/storage-move", [=, this](const http::Request& request,
+                                                          http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            const fs::path folder =
+                Utf8ToWide(body.is_object() ? body.value("folder", "") : std::string{});
+            if (!folder.is_absolute()) return failure(response, L"请写出文件夹的完整路径", 422);
+            const HostHooks host = Hooks();
+            std::wstring error = L"当前运行方式不支持移动工程存储";
+            if (!host.moveStorage || !host.moveStorage(folder, error))
+                return failure(response, error);
+            reply(response, {{"ok", true}, {"started", true}}, 202);
+        });
+        server.Post("/v5/local/peers", [=, this](const http::Request& request,
+                                                   http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            std::wstring message;
+            if (!owner->AddManualPeer(
+                    body.is_object() ? body.value("endpoint", "") : std::string{}, message))
+                return failure(response, message);
+            const HostHooks host = Hooks();
+            if (host.settingsChanged) host.settingsChanged();
+            reply(response, {{"ok", true}, {"message", WideToUtf8(message)}});
+        });
+        server.Post("/v5/local/update", [=, this](const http::Request& request,
+                                                    http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            const bool install = body.is_object() && body.value("install", false);
+            std::wstring error;
+            const auto offer = owner->CheckForLanUpdate(error, &stopRequested);
+            json result = {{"ok", true}, {"current_version", kRenderMeshAppVersion},
+                           {"available", offer.has_value()}};
+            if (!offer) {
+                if (!error.empty()) return failure(response, error);
+                return reply(response, result);
+            }
+            result["version"] = offer->version;
+            result["from"] = offer->nodeName;
+            result["size"] = offer->sizeBytes;
+            if (!install) return reply(response, result);
+            if (workerAssigned.load() > 0)
+                return failure(response, L"本机正在渲染。请等当前任务包完成，或先停止任务再更新");
+            const HostHooks host = Hooks();
+            fs::path pending;
+            if (!host.installUpdate) return failure(response, L"当前运行方式不支持安装更新");
+            if (!owner->DownloadLanUpdate(*offer, pending, error, &stopRequested) ||
+                !host.installUpdate(*offer, pending, error))
+                return failure(response, error);
+            result["installing"] = true;
+            reply(response, result);
+        });
+        server.Get("/v5/local/frame-log", [=, this](const http::Request& request,
+                                                      http::Response& response) {
+            if (!localControl(request, response)) return;
+            const auto job = owner->FindJob(request.get_param_value("id"));
+            if (!job) return failure(response, L"未找到任务", 404);
+            const std::string wanted = request.get_param_value("frame");
+            const auto frame = std::find_if(
+                job->frames.begin(), job->frames.end(),
+                [&](const FrameTask& value) { return std::to_string(value.frame) == wanted; });
+            if (frame == job->frames.end())
+                return failure(response, L"任务中没有第 " + Utf8ToWide(wanted) + L" 帧", 404);
+            reply(response, {
+                {"ok", true}, {"frame", frame->frame}, {"state", TaskStateName(frame->state)},
+                {"node", frame->assignedNodeName}, {"error", frame->error},
+                {"output", WideToUtf8(frame->output.wstring())},
+                {"log_file", WideToUtf8(frame->log.wstring())},
+                {"log", json::parse(json(ReadFileText(frame->log)).dump(
+                    -1, ' ', false, json::error_handler_t::replace)).get<std::string>()}});
+        });
+        auto workersJson = [this](const RenderJob& job) {
+            json rows = json::array();
+            std::set<std::string> known;
+            for (const auto& transfer : job.projectTransfers) {
+                known.insert(transfer.nodeId);
+                rows.push_back({{"node_id", transfer.nodeId}, {"name", transfer.nodeName},
+                                {"selected", transfer.state != ProjectTransferState::Excluded},
+                                {"state", TransferStateName(transfer.state)},
+                                {"detail", transfer.error}});
+            }
+            for (const auto& peer : owner->Peers()) {
+                if (known.contains(peer.nodeId)) continue;
+                const std::wstring problem = PeerJobProblem(job, peer);
+                rows.push_back({{"node_id", peer.nodeId}, {"name", peer.name},
+                                {"selected", false},
+                                {"state", problem.empty() ? "available" : "unavailable"},
+                                {"detail", WideToUtf8(problem)}});
+            }
+            return rows;
+        };
+        server.Get("/v5/local/job-workers", [=, this](const http::Request& request,
+                                                        http::Response& response) {
+            if (!localControl(request, response)) return;
+            const auto job = owner->FindJob(request.get_param_value("id"));
+            if (!job) return failure(response, L"未找到任务", 404);
+            reply(response, {{"ok", true}, {"workers", workersJson(*job)}});
+        });
+        server.Post("/v5/local/job-workers", [=, this](const http::Request& request,
+                                                         http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            if (!body.is_object()) return failure(response, L"请求无效", 422);
+            try {
+                const std::string id = body.value("id", "");
+                std::wstring error;
+                bool ok = true;
+                if (body.contains("workers"))
+                    ok = owner->SetJobParticipants(
+                        id, body.value("workers", std::vector<std::string>{}), error);
+                for (const auto& node : body.value("retry", std::vector<std::string>{}))
+                    ok = ok && owner->RetryProjectTransfer(id, node, error);
+                if (!ok) return failure(response, error);
+                const auto job = owner->FindJob(id);
+                if (!job) return failure(response, L"未找到任务", 404);
+                reply(response, {{"ok", true}, {"workers", workersJson(*job)}});
+            } catch (const json::exception&) {
+                failure(response, L"请求无效", 422);
+            }
+        });
+        auto contributionsJson = [this] {
+            json rows = json::array();
+            const auto records = owner->Contributions();
+            for (auto record = records.rbegin(); record != records.rend(); ++record)
+                rows.push_back({
+                    {"package_id", record->packageId}, {"job_id", record->jobId},
+                    {"job_name", record->jobName}, {"origin", record->originName},
+                    {"frames", record->frames}, {"completed_frames", record->completedFrames},
+                    {"state", record->state}, {"error", record->error},
+                    {"started_at", UnixMilliseconds(record->startedAt)},
+                    {"ended_at", UnixMilliseconds(record->endedAt)}});
+            return rows;
+        };
+        server.Get("/v5/local/contributions", [=](const http::Request& request,
+                                                          http::Response& response) {
+            if (!localControl(request, response)) return;
+            reply(response, {{"ok", true}, {"contributions", contributionsJson()}});
+        });
+        server.Post("/v5/local/contributions", [=, this](const http::Request& request,
+                                                           http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            std::vector<std::string> ids;
+            if (body.is_object() && body.value("all", false)) {
+                for (const auto& record : owner->Contributions())
+                    ids.push_back(record.packageId);
+            } else if (body.is_object()) {
+                ids = body.value("package_ids", ids);
+            }
+            std::wstring error;
+            // Clearing an empty list is not an error.
+            const bool nothing = ids.empty() && body.is_object() && body.value("all", false);
+            if (!nothing && !owner->DeleteContributionHistory(ids, error))
+                return failure(response, error);
+            reply(response, {{"ok", true}, {"cleared", ids.size()},
+                             {"contributions", contributionsJson()}});
         });
         // The command line prepares a project in its own process, like the
         // desktop window; the node only assigns the folder in the library.
@@ -3481,7 +3831,9 @@ struct NodeApp::Impl {
             if (!localControl(request, response)) return;
             const auto job = owner->FindJob(request.get_param_value("id"));
             if (!job) return failure(response, L"未找到任务", 404);
-            reply(response, {{"ok", true}, {"job", JobJson(*job, true)}});
+            const bool frames = !request.has_param("frames") ||
+                request.get_param_value("frames") != "0";
+            reply(response, {{"ok", true}, {"job", JobJson(*job, frames)}});
         });
         server.Post("/v5/local/jobs", [=, this](const http::Request& request,
                                                   http::Response& response) {
@@ -3530,6 +3882,19 @@ struct NodeApp::Impl {
                 ok = owner->ResumeStoppedJob(id, error);
             } else if (action == "retry") {
                 ok = owner->RetryFailedFrames(id, error);
+            } else if (action == "retry_frame") {
+                const int number = body.value("frame", -1);
+                const auto frame = std::find_if(
+                    job->frames.begin(), job->frames.end(),
+                    [&](const FrameTask& value) { return value.frame == number; });
+                if (frame == job->frames.end())
+                    return failure(response, L"任务中没有第 " + std::to_wstring(number) + L" 帧");
+                ok = owner->RetryFrame(id, frame->taskId, error);
+            } else if (action == "priority") {
+                ok = owner->SetJobPriority(id, body.value("high", false), error);
+            } else if (action == "save") {
+                ok = owner->SaveJobAs(id, Utf8ToWide(body.value("destination", "")), error,
+                                      &stopRequested);
             } else if (action == "delete") {
                 ok = owner->DeleteJob(id, error);
                 if (ok) return reply(response, {{"ok", true}, {"deleted", id}});
@@ -7723,6 +8088,11 @@ void NodeApp::Stop() {
     if (impl_->cacheThread.joinable()) impl_->cacheThread.join();
     WSACleanup();
     LogInfo("node stopped");
+}
+
+void NodeApp::SetHostHooks(HostHooks hooks) {
+    std::scoped_lock lock(impl_->callbackMutex);
+    impl_->hooks = std::move(hooks);
 }
 
 void NodeApp::SetChangedCallback(std::function<void()> callback) {

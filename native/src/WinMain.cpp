@@ -44,6 +44,8 @@ constexpr UINT WM_RM_BLENDER_INSTALL_PROGRESS = WM_APP + 12;
 constexpr UINT WM_RM_BLENDER_INSTALLED = WM_APP + 13;
 constexpr UINT WM_RM_BLENDER_CATALOG = WM_APP + 14;
 constexpr UINT WM_RM_UPDATE_APPLIED = WM_APP + 15;
+constexpr UINT WM_RM_SETTINGS_CHANGED = WM_APP + 16;
+constexpr UINT WM_RM_STORAGE_MOVE = WM_APP + 17;
 constexpr UINT_PTR TIMER_HEARTBEAT = 1;
 constexpr UINT_PTR TIMER_BURST_REFRESH = 3;
 constexpr UINT_PTR TIMER_UI_TEST_REPORT = 4;
@@ -197,6 +199,9 @@ enum ControlId {
 };
 
 std::unique_ptr<NodeApp> gApp;
+// Start options of this process. An update restarts it the same way: with its
+// data folder, and as `serve` when it runs without a window.
+std::vector<std::wstring> gRestartArguments;
 HWND gWindow = nullptr;
 HANDLE gSingleInstanceMutex = nullptr;
 HANDLE gSingleInstanceReadyEvent = nullptr;
@@ -2548,22 +2553,56 @@ std::wstring ChooseFolder(const wchar_t* title, const fs::path& suggested = {}) 
     return selected;
 }
 
-void StartProjectStorageMigration() {
-    if (!gApp || gJobOperationRunning.load() ||
-        gPreflightRunning.load()) {
-        ShowInternalNotice(
-            L"暂时无法更改工程存储",
-            L"请等待当前工程读取、上传或文件操作完成后再更改位置。");
+// Progress and result of a move for the command line. The node is stopped
+// while files move, so the command reads this file instead of asking it.
+void WriteStorageMoveState(const char* state, int percent, const std::wstring& message) {
+    std::wstring ignored;
+    WriteFileAtomic(gApp->DataDir() / L"storage-move.json",
+                    json{{"state", state}, {"percent", percent},
+                         {"message", WideToUtf8(message)},
+                         {"process", GetCurrentProcessId()}}.dump(), ignored);
+}
+
+// Moves the project storage while the node is stopped, then starts it again.
+bool MoveProjectStorage(const fs::path& destination, std::wstring& message) {
+    int written = -1;
+    gApp->Stop();
+    bool ok = gApp->MigrateProjectStorage(
+        destination,
+        [&](int percent) {
+            gStorageMigrationPercent = std::clamp(percent, 0, 100);
+            if (gStorageMigrationPercent.load() == written) return;
+            written = gStorageMigrationPercent.load();
+            WriteStorageMoveState("running", written, {});
+        },
+        &gJobOperationCancel, message);
+    std::wstring startError;
+    if (!gApp->Start(startError)) {
+        ok = false;
+        message += message.empty() ? L"" : L"\n\n";
+        message += L"节点服务重新启动失败：" + startError;
+    }
+    WriteStorageMoveState(ok ? "done" : "failed", ok ? 100 : 0, message);
+    return ok;
+}
+
+std::wstring StorageMoveProblem() {
+    if (!gApp || gJobOperationRunning.load() || gPreflightRunning.load())
+        return L"请等待当前工程读取、上传或文件操作完成后再更改位置。";
+    if (gApp->AssignedCount() > 0)
+        return L"本机正在渲染。请等待当前帧完成或停止对应任务后再迁移工程存储。";
+    return {};
+}
+
+void StartProjectStorageMigration(fs::path destination = {}) {
+    const bool requested = !destination.empty();
+    if (const std::wstring problem = StorageMoveProblem(); !problem.empty()) {
+        if (requested) WriteStorageMoveState("failed", 0, problem);
+        ShowInternalNotice(L"暂时无法更改工程存储", problem);
         return;
     }
-    if (gApp->AssignedCount() > 0) {
-        ShowInternalNotice(
-            L"本机正在渲染",
-            L"请等待当前帧完成或停止对应任务后再迁移工程存储。");
-        return;
-    }
-    const std::wstring selected = ChooseFolder(L"选择新的 RenderMesh 工程存储目录");
-    if (selected.empty()) return;
+    if (!requested) destination = ChooseFolder(L"选择新的 RenderMesh 工程存储目录");
+    if (destination.empty()) return;
     StopPreviewGeneration();
     if (gJobOperation.joinable()) gJobOperation.join();
     gStorageMigrationPercent = 0;
@@ -2571,22 +2610,10 @@ void StartProjectStorageMigration() {
     gJobOperationRunning = true;
     ShowWorkflowProgress(WorkflowProgressStage::MigratingStorage);
     SetStatusText(L"正在后台复制并校验工程存储；节点服务会短暂停止。");
-    gJobOperation = std::thread([destination = fs::path(selected)] {
+    gJobOperation = std::thread([destination = std::move(destination)] {
         auto* result = new JobOperationResult;
         result->kind = JobOperationKind::StorageMigration;
-        gApp->Stop();
-        result->ok = gApp->MigrateProjectStorage(
-            destination,
-            [](int percent) {
-                gStorageMigrationPercent = std::clamp(percent, 0, 100);
-            },
-            &gJobOperationCancel, result->message);
-        std::wstring startError;
-        if (!gApp->Start(startError)) {
-            result->ok = false;
-            result->message += result->message.empty() ? L"" : L"\n\n";
-            result->message += L"节点服务重新启动失败：" + startError;
-        }
+        result->ok = MoveProjectStorage(destination, result->message);
         {
             std::scoped_lock lock(gJobOperationResultMutex);
             delete gPendingJobOperationResult;
@@ -3466,32 +3493,32 @@ Config ReadConfigFromUi() {
     return config;
 }
 
+// Saves settings together with the Windows auto-start entry. The settings page
+// and the command line both use it.
+bool ApplySettings(Config config, std::wstring& error) {
+    const Config previous = gApp->GetConfig();
+    const bool autoStartRegistrationChanged =
+        gAutoStartRegistrationEnabled && previous.autoStart != config.autoStart;
+    if (autoStartRegistrationChanged && !SyncAutoStartRegistration(config, error))
+        return false;
+    if (gApp->UpdateConfig(std::move(config), error)) return true;
+    std::wstring rollbackError;
+    if (autoStartRegistrationChanged &&
+        !SyncAutoStartRegistration(previous, rollbackError))
+        error += L"；开机自启注册表回滚失败，当前启动状态可能与界面不一致：" + rollbackError;
+    return false;
+}
+
 bool SaveSettings() {
     if (!gApp || gLoadingSettings) return false;
     const Config previous = gApp->GetConfig();
     Config config = ReadConfigFromUi();
     std::wstring error;
-    const bool autoStartRegistrationChanged =
-        gAutoStartRegistrationEnabled && previous.autoStart != config.autoStart;
-    if (autoStartRegistrationChanged &&
-        !SyncAutoStartRegistration(config, error)) {
+    if (!ApplySettings(config, error)) {
         SetStatusText(L"设置未保存：" + error);
         return false;
     }
-    if (!gApp->UpdateConfig(config, error)) {
-        if (autoStartRegistrationChanged) {
-            const std::wstring persistenceError = error;
-            std::wstring rollbackError;
-            if (!SyncAutoStartRegistration(previous, rollbackError)) {
-                error = persistenceError +
-                    L"；开机自启注册表回滚失败，当前启动状态可能与界面不一致：" +
-                    rollbackError;
-            }
-        }
-        SetStatusText(L"设置未保存：" + error);
-        return false;
-    }
-    if (autoStartRegistrationChanged) gAutoStartStartupWarning.clear();
+    if (previous.autoStart != config.autoStart) gAutoStartStartupWarning.clear();
     gSettingsDirty = false;
     SetStatusText(L"设置已自动保存");
     if (previous.theme != config.theme) ApplyTheme();
@@ -4499,32 +4526,17 @@ void RefreshUploadWindow() {
     for (const auto& peer : peers) {
         if (peer.nodeId == localNodeId || knownNodes.contains(peer.nodeId) || !peer.trusted)
             continue;
-        const bool bundleCapable =
-            !job->projectBundle || peer.supportsResumableProjectUpload;
-        const bool eligible = peer.shareEnabled && peer.rendererReady &&
-            PeerAcceptsJob(*job, peer);
+        const bool eligible = PeerJobProblem(*job, peer).empty();
         if (eligible) gUploadSelectableNodeIds.insert(peer.nodeId);
         std::wstring hardware = Utf8ToWide(peer.cpuModel);
         if (!peer.gpuModels.empty()) {
             if (!hardware.empty()) hardware += L" / ";
             hardware += Utf8ToWide(peer.gpuModels.front());
         }
-        std::wstring detail;
-        if (!peer.shareEnabled) detail = L"该电脑未开启算力共享";
-        else if (!peer.rendererReady) detail = L"该电脑未检测到可用的 Blender";
-        else if (job->Library() && peer.libraryId.empty())
-            detail = L"该电脑没有使用 NAS 模式，或 RenderMesh 版本不支持 NAS 模式";
-        else if (job->Library() && peer.libraryId != job->libraryId)
-            detail = L"该电脑连接的是另一个 NAS 共享库";
-        else if (job->Library() && !peer.libraryReady)
-            detail = L"该电脑暂时连接不上 NAS 共享库";
-        else if (job->Library()) detail = L"加入后会先检查它能否读取 NAS 上的工程";
-        else if (!peer.libraryId.empty())
-            detail = L"该电脑使用公司 NAS 模式，不接收工程副本";
-        else if (!peer.supportsProjectCache) detail = L"该电脑版本过旧，不支持工程缓存";
-        else if (!bundleCapable)
-            detail = L"该工程包含 tex 文件夹；请先把该电脑更新到 RenderMesh 0.2.29 或更高版本";
-        else detail = L"新加入的在线电脑；勾选并应用后会在后台同步工程";
+        const std::wstring problem = PeerJobProblem(*job, peer);
+        const std::wstring detail = !problem.empty() ? problem
+            : job->Library() ? L"加入后会先检查它能否读取 NAS 上的工程"
+                             : L"新加入的在线电脑；勾选并应用后会在后台同步工程";
         rows.push_back({Utf8ToWide(peer.nodeId), {
             Utf8ToWide(peer.name), hardware.empty() ? L"未报告" : hardware,
             eligible ? L"可加入" : L"不可用", L"-", L"-", detail},
@@ -4879,42 +4891,6 @@ std::wstring DefaultTestFrames(const RenderJob& job) {
         textValue += std::to_wstring(frame);
     }
     return textValue;
-}
-
-const RenderSoftwareProfile* FindRenderSoftwareProfile(
-    const Config& config, const std::string& profileId) {
-    auto profile = std::find_if(
-        config.renderSoftwareProfiles.begin(), config.renderSoftwareProfiles.end(),
-        [&](const RenderSoftwareProfile& value) { return value.id == profileId; });
-    return profile == config.renderSoftwareProfiles.end() ? nullptr : &*profile;
-}
-
-bool RemoveRenderSoftwareProfile(Config& config, const std::string& profileId,
-                                 std::wstring& removedName,
-                                 std::wstring& error) {
-    auto selected = std::find_if(
-        config.renderSoftwareProfiles.begin(), config.renderSoftwareProfiles.end(),
-        [&](const RenderSoftwareProfile& profile) {
-            return profile.id == profileId;
-        });
-    if (selected == config.renderSoftwareProfiles.end()) {
-        error = L"当前配置尚未保存，无法删除";
-        return false;
-    }
-    if (config.renderSoftwareProfiles.size() <= 1) {
-        error = L"至少需要保留一个渲染软件配置";
-        return false;
-    }
-    const size_t removedIndex = static_cast<size_t>(
-        std::distance(config.renderSoftwareProfiles.begin(), selected));
-    removedName = Utf8ToWide(selected->name);
-    config.renderSoftwareProfiles.erase(selected);
-    const size_t nextIndex = std::min(
-        removedIndex, config.renderSoftwareProfiles.size() - 1);
-    const auto& next = config.renderSoftwareProfiles[nextIndex];
-    config.lastRenderSoftwareProfileId = next.id;
-    config.blenderPath = next.installPath;
-    return true;
 }
 
 void UpdateRenderSoftwareProfileEditControls(HWND window) {
@@ -10249,6 +10225,22 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             }
             return 0;
         }
+        case WM_RM_SETTINGS_CHANGED:
+            // The command line changed settings: show them, and do not save the
+            // older values that are still in the edit fields.
+            KillTimer(window, TIMER_SETTINGS_AUTOSAVE);
+            LoadConfigIntoUi();
+            if (gInternalDialog && gInternalDialogMode == InternalDialogMode::StorageSetup &&
+                !gApp->GetConfig().storageMode.empty())
+                CloseInternalDialog();
+            InvalidateRect(Item(ID_SHARE), nullptr, TRUE);
+            RefreshLists();
+            return 0;
+        case WM_RM_STORAGE_MOVE: {
+            const std::unique_ptr<fs::path> destination(reinterpret_cast<fs::path*>(lParam));
+            if (destination) StartProjectStorageMigration(*destination);
+            return 0;
+        }
         case WM_RM_JOB_OPERATION: {
             std::unique_ptr<JobOperationResult> result;
             {
@@ -10708,7 +10700,7 @@ void RelaunchAfterUpdateFailure(const fs::path& target, const fs::path& backup,
         return;
     PROCESS_INFORMATION previous{};
     std::wstring launchError;
-    if (StartProcess(executable, {}, 0, previous, launchError)) {
+    if (StartProcess(executable, gRestartArguments, 0, previous, launchError)) {
         CloseHandle(previous.hThread);
         CloseHandle(previous.hProcess);
         LogWarning("LAN updater relaunched the previous executable after failure; code=" +
@@ -10775,13 +10767,14 @@ bool LaunchUpdaterHelper(const UpdateDownloadResult& result, std::wstring& error
         return false;
     }
     PROCESS_INFORMATION process{};
-    if (!StartProcess(
-            helper,
-            {L"--apply-update", std::to_wstring(GetCurrentProcessId()),
-             staged.wstring(), target.wstring(), backup.wstring(),
-             Utf8ToWide(result.offer.version), Utf8ToWide(result.offer.sha256),
-             L"--update-ready-event", readyEventName},
-            CREATE_NO_WINDOW, process, error)) {
+    std::vector<std::wstring> arguments = {
+        L"--apply-update", std::to_wstring(GetCurrentProcessId()),
+        staged.wstring(), target.wstring(), backup.wstring(),
+        Utf8ToWide(result.offer.version), Utf8ToWide(result.offer.sha256),
+        L"--update-ready-event", readyEventName, L"--data-dir", gApp->DataDir().wstring()};
+    for (const auto& argument : gRestartArguments)
+        arguments.insert(arguments.end(), {L"--restart-arg", argument});
+    if (!StartProcess(helper, arguments, CREATE_NO_WINDOW, process, error)) {
         CloseHandle(readyEvent);
         fs::remove(staged, ignored);
         fs::remove(helper, ignored);
@@ -10930,7 +10923,7 @@ int ApplyDownloadedUpdate(DWORD parentProcessId, const fs::path& pending,
         PROCESS_INFORMATION previous{};
         std::wstring relaunchError;
         const fs::path relaunch = restored ? target : backup;
-        if (StartProcess(relaunch, {}, 0, previous, relaunchError)) {
+        if (StartProcess(relaunch, gRestartArguments, 0, previous, relaunchError)) {
             CloseHandle(previous.hThread);
             CloseHandle(previous.hProcess);
         }
@@ -10938,15 +10931,15 @@ int ApplyDownloadedUpdate(DWORD parentProcessId, const fs::path& pending,
     }
     PROCESS_INFORMATION replacement{};
     std::wstring launchError;
-    if (!StartProcess(target,
-                      {L"--updated-from", Utf8ToWide(version),
-                       L"--update-health-event", healthEventName}, 0,
-                      replacement, launchError)) {
+    std::vector<std::wstring> restart = gRestartArguments;
+    restart.insert(restart.end(), {L"--updated-from", Utf8ToWide(version),
+                                   L"--update-health-event", healthEventName});
+    if (!StartProcess(target, restart, 0, replacement, launchError)) {
         CloseHandle(healthEvent);
         const bool restored = restorePrevious();
         PROCESS_INFORMATION previous{};
         const fs::path relaunch = restored ? target : backup;
-        if (StartProcess(relaunch, {}, 0, previous, launchError)) {
+        if (StartProcess(relaunch, gRestartArguments, 0, previous, launchError)) {
             CloseHandle(previous.hThread);
             CloseHandle(previous.hProcess);
         }
@@ -10966,7 +10959,7 @@ int ApplyDownloadedUpdate(DWORD parentProcessId, const fs::path& pending,
         const bool restored = restorePrevious();
         PROCESS_INFORMATION previous{};
         const fs::path relaunch = restored ? target : backup;
-        if (StartProcess(relaunch, {}, 0, previous, launchError)) {
+        if (StartProcess(relaunch, gRestartArguments, 0, previous, launchError)) {
             CloseHandle(previous.hThread);
             CloseHandle(previous.hProcess);
         }
@@ -11159,6 +11152,51 @@ int RunDeveloperCommand(DeveloperCommand command, const fs::path& dataDir) {
 }
 #endif  // RM_DEV_TOOLS
 
+std::mutex gServeStorageMoveMutex;
+std::optional<fs::path> gServeStorageMove;
+
+// Connects the local control API with the operations of this process.
+NodeApp::HostHooks MakeHostHooks() {
+    NodeApp::HostHooks hooks;
+    hooks.applySettings = ApplySettings;
+    hooks.settingsChanged = [] {
+        if (gWindow) PostMessageW(gWindow, WM_RM_SETTINGS_CHANGED, 0, 0);
+    };
+    hooks.moveStorage = [](const fs::path& folder, std::wstring& error) {
+        std::scoped_lock lock(gServeStorageMoveMutex);
+        error = StorageMoveProblem();
+        if (error.empty() && gServeStorageMove) error = L"工程存储正在移动";
+        if (!error.empty()) return false;
+        WriteStorageMoveState("running", 0, {});
+        if (!gWindow) {
+            gServeStorageMove = folder;
+            return true;
+        }
+        auto destination = std::make_unique<fs::path>(folder);
+        if (PostMessageW(gWindow, WM_RM_STORAGE_MOVE, 0,
+                         reinterpret_cast<LPARAM>(destination.get())))
+            destination.release();
+        return true;
+    };
+    hooks.installUpdate = [](const UpdateOffer& offer, const fs::path& pending,
+                             std::wstring& error) {
+        if (!LaunchUpdaterHelper({true, offer, pending, {}}, error)) return false;
+        // The command waits for the answer to its request; then this process
+        // ends and the helper replaces the program.
+        std::thread([] {
+            Sleep(800);
+            auto applied = std::make_unique<UpdateApplyResult>();
+            applied->ok = true;
+            if (!gWindow) gServeStopRequested = true;
+            else if (PostMessageW(gWindow, WM_RM_UPDATE_APPLIED, 0,
+                                  reinterpret_cast<LPARAM>(applied.get())))
+                applied.release();
+        }).detach();
+        return true;
+    };
+    return hooks;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     OleInitialize(nullptr);
@@ -11206,6 +11244,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             updateVersion = WideToUtf8(arguments[++i]);
             updateSha256 = WideToUtf8(arguments[++i]);
         }
+        else if (arg == L"--restart-arg" && i + 1 < argumentCount)
+            gRestartArguments.push_back(arguments[++i]);
         else if (arg == L"--update-ready-event" && i + 1 < argumentCount)
             updateReadyEventName = arguments[++i];
         else if (arg == L"--update-health-event" && i + 1 < argumentCount)
@@ -11289,7 +11329,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         LogWarning("auto-start registration refresh failed: " +
                    WideToUtf8(gAutoStartStartupWarning));
     if (overridePort >= 1024 && overridePort <= 65535) config.httpPort = overridePort;
+    if (serve) gRestartArguments = {L"serve"};
+    gRestartArguments.insert(gRestartArguments.end(), {L"--data-dir", dataDir.wstring()});
+    if (overridePort)
+        gRestartArguments.insert(gRestartArguments.end(),
+                                 {L"--port", std::to_wstring(overridePort)});
+    if (noUpdateCheck) gRestartArguments.push_back(L"--no-update-check");
+    if (noAutoStartRegistration)
+        gRestartArguments.push_back(L"--no-autostart-registration");
     gApp = std::make_unique<NodeApp>(std::move(store), config);
+    gApp->SetHostHooks(MakeHostHooks());
     std::wstring error;
     if (!gApp->Start(error)) {
         MessageBoxW(nullptr, error.c_str(), L"RenderMesh 启动失败", MB_ICONERROR);
@@ -11306,7 +11355,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             return 8;
         }
     }
+    // Tells the updater that the new version works; otherwise it goes back.
+    auto acknowledgeUpdate = [&] {
+        if (updateHealthEventName.empty()) return true;
+        HANDLE healthEvent = OpenEventW(
+            EVENT_MODIFY_STATE, FALSE, updateHealthEventName.c_str());
+        const BOOL healthy = healthEvent ? SetEvent(healthEvent) : FALSE;
+        if (healthEvent) CloseHandle(healthEvent);
+        if (healthy) LogInfo("updated instance acknowledged node service readiness");
+        else LogError("updated instance could not acknowledge service readiness");
+        return healthy != FALSE;
+    };
     if (headless) {
+        if (!acknowledgeUpdate()) {
+            gApp->Stop();
+            ReleaseSingleInstance();
+            OleUninitialize();
+            return 12;
+        }
         if (serve) {
             if (gSingleInstanceReadyEvent) SetEvent(gSingleInstanceReadyEvent);
             PrintToParentConsole(L"RenderMesh " + Utf8ToWide(kRenderMeshAppVersion) +
@@ -11317,8 +11383,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         auto deadline = runSeconds > 0
             ? std::chrono::steady_clock::now() + std::chrono::seconds(runSeconds)
             : std::chrono::steady_clock::time_point::max();
-        while (std::chrono::steady_clock::now() < deadline && !gServeStopRequested.load())
+        while (std::chrono::steady_clock::now() < deadline && !gServeStopRequested.load()) {
             Sleep(200);
+            std::optional<fs::path> destination;
+            {
+                std::scoped_lock lock(gServeStorageMoveMutex);
+                destination = gServeStorageMove;
+            }
+            if (!destination) continue;
+            std::wstring message;
+            if (!MoveProjectStorage(*destination, message))
+                LogError("project storage move failed: " + WideToUtf8(message));
+            std::scoped_lock lock(gServeStorageMoveMutex);
+            gServeStorageMove.reset();
+        }
         if (!stateReport.empty()) {
             const Config current = gApp->GetConfig();
             const auto peers = gApp->Peers();
@@ -11431,21 +11509,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         OleUninitialize();
         return 11;
     }
-    if (!updateHealthEventName.empty()) {
-        HANDLE updateHealthEvent = OpenEventW(
-            EVENT_MODIFY_STATE, FALSE, updateHealthEventName.c_str());
-        const BOOL updateHealthy = updateHealthEvent
-            ? SetEvent(updateHealthEvent) : FALSE;
-        if (updateHealthEvent) CloseHandle(updateHealthEvent);
-        if (!updateHealthy) {
-            LogError("updated instance could not acknowledge service readiness");
-            DestroyWindow(gWindow);
-            gApp->Stop();
-            ReleaseSingleInstance();
-            OleUninitialize();
-            return 12;
-        }
-        LogInfo("updated instance acknowledged UI and node service readiness");
+    if (!acknowledgeUpdate()) {
+        DestroyWindow(gWindow);
+        gApp->Stop();
+        ReleaseSingleInstance();
+        OleUninitialize();
+        return 12;
     }
     gApp->SetChangedCallback([] {
         QueueModelRefresh();

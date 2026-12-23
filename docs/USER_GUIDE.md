@@ -162,6 +162,8 @@ shot010/
 
 备份前先停止任务并退出程序。备份数据目录、单独设置的工程存储目录、源工程和输出目录。`config.json` 含节点凭证，不要上传到公开仓库或问题反馈。
 
+没有显示器的电脑可以用命令行完成同样的设置，见 [CLI 指南](CLI.md#流程一无界面电脑首次配置)。
+
 ## 9. 更新
 
 从 [Releases](https://github.com/FELIXDAD/RenderMesh/releases/latest) 下载新版本。停止任务并退出 RenderMesh 后，替换程序文件。保留数据目录。

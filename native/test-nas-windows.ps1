@@ -27,6 +27,9 @@ $background = [ordered]@{
     'nas-main' = @($Python, @($nas, $exe, $Blender, $NasFolder, $LocalFolder, 'main'))
     'nas-changed' = @($Python, @($nas, $exe, $Blender, $NasFolder, $LocalFolder, 'changed'))
     'nas-outage' = @($Python, @($nas, $exe, $Blender, $NasFolder, $LocalFolder, 'outage'))
+    'cli-manual' = @($Python, @((Join-Path $native 'test-cli-manual.py'),
+        (Join-Path $native 'build\test-901\RenderMesh.exe'),
+        (Join-Path $native 'build\test-902\RenderMesh.exe'), $Blender, $NasFolder, $LocalFolder))
     'local-mode-cli' = @($Python, @((Join-Path $native 'test-cli-import.py'), $exe, $Blender))
     'legacy-jobs' = @($Python, @((Join-Path $native 'test-legacy-job-import.py'), $exe))
     'auto-pairing' = @($shell, ((& $script 'test-auto-pairing.ps1') + @('-ExePath', $exe, '-RunSeconds', '8')))
@@ -55,7 +58,7 @@ function Start-Check([string]$Name, $Command) {
 }
 
 $summary = @()
-function Complete-Check($Check, [int]$Minutes = 12) {
+function Complete-Check($Check, [int]$Minutes = 25) {
     $left = [int](($Check.Started.AddMinutes($Minutes) - (Get-Date)).TotalMilliseconds)
     $timedOut = -not $Check.Process.WaitForExit([Math]::Max(1, $left))
     if ($timedOut) {

@@ -86,6 +86,8 @@ python .\native\test-nas-library.py .\native\build\Release\RenderMesh.exe "C:\Pr
 
 最后一个参数为 `main`、`changed`（素材被修改）或 `outage`（NAS 断开），三项可以同时运行。`native/test-nas-windows.ps1` 一次运行全部检查。
 
+`native/test-cli-manual.py` 按顺序执行 [CLI 指南](CLI.md) 里的每段示例，并核对手册与 `help` 是否一致。它需要两个数字版本号的构建来真正安装一次局域网更新，用 `native/build-mac.sh --test-version 0.3.901 --output-dir native/build/test-901` 生成。修改命令行时要同时更新手册和 `Cli.cpp` 的帮助文本。
+
 ### 在 macOS 上编译
 
 macOS 只能交叉编译，自检、界面和渲染仍要在 Windows 上运行。把 [llvm-mingw 20260616](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260616) 的 `ucrt-macos-universal` 包解压到 `tools/`，再运行：

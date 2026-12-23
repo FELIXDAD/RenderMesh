@@ -110,6 +110,25 @@ LibraryStatus ProbeLibrary(const SharedLibrary& library);
 bool WriteLibraryNodeRecord(const SharedLibrary& library, const std::string& nodeId,
                             const std::string& nodeName, std::wstring& error);
 
+struct LibraryNodeRecord {
+    std::string nodeId;
+    std::string name;
+    std::string version;
+    int64_t seenAt = 0;
+};
+// Computers that used the library, the last contact first.
+std::vector<LibraryNodeRecord> ReadLibraryNodeRecords(const SharedLibrary& library);
+
+struct LibraryFolderCheck {
+    fs::path path;          // network form
+    std::string libraryId;  // empty when the folder is not a library yet
+    uint64_t freeBytes = 0;
+};
+// Tests whether a folder could be a library: on the network, readable and
+// writable. Leaves nothing behind.
+bool CheckLibraryFolder(const fs::path& folder, LibraryFolderCheck& result,
+                        std::wstring& error);
+
 // ---------------------------------------------------------------- manifest
 
 struct FileStamp {

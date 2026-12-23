@@ -914,6 +914,11 @@ bool IsNewerAppVersion(const std::string& candidate, const std::string& current)
 }
 
 fs::path DefaultDataDirectory() {
+    wchar_t configured[32768]{};
+    const DWORD length = GetEnvironmentVariableW(
+        L"RENDERMESH_DATA_DIR", configured, static_cast<DWORD>(std::size(configured)));
+    if (length > 0 && length < std::size(configured) && fs::path(configured).is_absolute())
+        return fs::path(configured).lexically_normal();
     // FOLDERID_LocalAppData, defined locally instead of linking libuuid.
     constexpr KNOWNFOLDERID kLocalAppData = {
         0xf1b32785, 0x6fba, 0x4fcf, {0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91}};
@@ -1027,6 +1032,42 @@ void NormalizeRenderSoftwareProfiles(Config& config) {
 }
 
 } // namespace
+
+const RenderSoftwareProfile* FindRenderSoftwareProfile(
+    const Config& config, const std::string& profileId) {
+    auto profile = std::find_if(
+        config.renderSoftwareProfiles.begin(), config.renderSoftwareProfiles.end(),
+        [&](const RenderSoftwareProfile& value) { return value.id == profileId; });
+    return profile == config.renderSoftwareProfiles.end() ? nullptr : &*profile;
+}
+
+bool RemoveRenderSoftwareProfile(Config& config, const std::string& profileId,
+                                 std::wstring& removedName,
+                                 std::wstring& error) {
+    auto selected = std::find_if(
+        config.renderSoftwareProfiles.begin(), config.renderSoftwareProfiles.end(),
+        [&](const RenderSoftwareProfile& profile) {
+            return profile.id == profileId;
+        });
+    if (selected == config.renderSoftwareProfiles.end()) {
+        error = L"当前配置尚未保存，无法删除";
+        return false;
+    }
+    if (config.renderSoftwareProfiles.size() <= 1) {
+        error = L"至少需要保留一个渲染软件配置";
+        return false;
+    }
+    const size_t removedIndex = static_cast<size_t>(
+        std::distance(config.renderSoftwareProfiles.begin(), selected));
+    removedName = Utf8ToWide(selected->name);
+    config.renderSoftwareProfiles.erase(selected);
+    const size_t nextIndex = std::min(
+        removedIndex, config.renderSoftwareProfiles.size() - 1);
+    const auto& next = config.renderSoftwareProfiles[nextIndex];
+    config.lastRenderSoftwareProfileId = next.id;
+    config.blenderPath = next.installPath;
+    return true;
+}
 
 bool SetActiveProfileExecutable(
     Config& config, const fs::path& executable, std::wstring& error) {

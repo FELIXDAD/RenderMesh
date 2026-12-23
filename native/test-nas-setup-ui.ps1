@@ -153,6 +153,19 @@ try {
     $status = Invoke-Cli @('storage', 'nas', $library)
     Start-Sleep -Seconds 4
     Save-Window $main 'settings.png'
+    # A setting from the command line shows up and is not written over later.
+    [void](Invoke-Cli @('settings', 'set', '--name', 'CLI-NAME', '--idle', '77'))
+    Start-Sleep -Seconds 2
+    if ($native::Text($native::GetDlgItem($main, 101)) -ne 'CLI-NAME') {
+        throw 'The settings page does not show the new computer name.'
+    }
+    [void](Invoke-Cli @('settings', 'set', '--share', 'off'))
+    Start-Sleep -Seconds 2
+    $stored = (Invoke-Cli @('settings')).settings
+    if ($stored.name -ne 'CLI-NAME' -or $stored.idle_after_seconds -ne 77) {
+        throw 'The window wrote over a setting from the command line.'
+    }
+    'settings from the command line are kept'
     'storage field: ' + $native::Text($native::GetDlgItem($main, 727))
     'output field: ' + $native::Text($native::GetDlgItem($main, 729))
 

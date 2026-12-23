@@ -6,7 +6,9 @@
 # proves compilation only; the self-test, UI and rendering checks need Windows.
 #
 # Usage: native/build-mac.sh [--debug] [--dev-tools] [--output-dir <dir>]
+#                            [--test-version <x.y.z>]
 #   --dev-tools builds RenderMesh-dev.exe (adds -DRM_DEV_TOOLS).
+#   --test-version overrides the program version, for tests of the LAN update.
 set -euo pipefail
 
 native_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -14,6 +16,7 @@ repo_root="$(dirname "$native_root")"
 configuration=Release
 dev_tools=0
 output_dir=""
+test_version=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -22,7 +25,10 @@ while [ $# -gt 0 ]; do
         --output-dir)
             [ $# -ge 2 ] || { echo "--output-dir needs a value." >&2; exit 2; }
             output_dir="$2"; shift ;;
-        -h|--help) sed -n '2,10s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; exit 0 ;;
+        --test-version)
+            [ $# -ge 2 ] || { echo "--test-version needs a value." >&2; exit 2; }
+            test_version="$2"; shift ;;
+        -h|--help) sed -n '2,12s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -66,6 +72,7 @@ common=(
     -Wno-language-extension-token
 )
 [ "$dev_tools" = 0 ] || common+=(-DRM_DEV_TOOLS)
+[ -z "$test_version" ] || common+=("-DRM_APP_VERSION=\"$test_version\"")
 link=(
     -municode -mwindows -static -static-libgcc -static-libstdc++
     -Wl,--gc-sections -Wl,--subsystem,windows -o "$output"

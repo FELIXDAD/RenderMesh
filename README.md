@@ -22,7 +22,7 @@ RenderMesh 把动画分成多个帧任务，交给其他电脑渲染，再把图
 - **检查结果**：先渲染测试帧，再启动完整任务。逐帧查看状态、时长、错误、日志和输出。
 - **保留输出**：收回主图和合成器 File Output 节点产生的文件，并写入提交电脑上对应的输出目录。
 - **管理任务**：停止、恢复、重试、删除任务，并调整参与渲染的电脑。
-- **接入脚本**：提供命令行和 JSON 输出，可用于自动化操作。
+- **接入脚本**：命令行覆盖任务、设置、NAS、参与电脑和更新，支持 JSON 输出和等待渲染完成。没有显示器的电脑可以全程用命令行配置。
 
 ## 使用条件
 
@@ -52,16 +52,16 @@ RenderMesh 把动画分成多个帧任务，交给其他电脑渲染，再把图
 
 ## 命令行示例
 
-先打开桌面程序。在 PowerShell 中运行：
+先打开桌面程序，或运行 `serve`。在 PowerShell 中提交工程、渲染测试帧，再渲染全部帧：
 
 ```powershell
-.\RenderMesh.exe version | Out-Host
-.\RenderMesh.exe status --json | Out-Host
-.\RenderMesh.exe inspect "D:\Projects\shot.blend" --json | Out-Host
-.\RenderMesh.exe submit "D:\Projects\shot.blend" --name shot010 --wait --json | Out-Host
+$job = (.\RenderMesh.exe submit "D:\Projects\shot.blend" --name shot010 --wait --json | ConvertFrom-Json).job.id
+.\RenderMesh.exe test $job --test-frames 1 --wait | Out-Host
+.\RenderMesh.exe start $job --wait | Out-Host
+.\RenderMesh.exe output $job | Out-Host
 ```
 
-`submit` 创建并同步任务。之后用 `test` 渲染测试帧，测试完成后再用 `start` 渲染完整范围。参见 [命令行指南](docs/CLI.md)。
+[命令行指南](docs/CLI.md)有每个命令的说明，以及无界面电脑配置、NAS 模式、批量提交和排查失败帧的完整流程。
 
 ## 数据和网络
 

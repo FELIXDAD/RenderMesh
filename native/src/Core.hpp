@@ -29,7 +29,13 @@ namespace rm {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
-inline constexpr char kRenderMeshAppVersion[] = "0.3.0-nas.1";
+// A numeric version is offered to the other computers as a LAN update, and only
+// numeric versions take one. A suffix keeps a special build out of that. Test
+// builds set RM_APP_VERSION to exercise the update itself.
+#ifndef RM_APP_VERSION
+#define RM_APP_VERSION "0.3.0-nas.1"
+#endif
+inline constexpr char kRenderMeshAppVersion[] = RM_APP_VERSION;
 inline constexpr int kBlenderFrameMin = 0;
 inline constexpr int kBlenderFrameMax = 1048574;
 
@@ -122,6 +128,7 @@ std::string CopyFileWithSha256(const fs::path& source, const fs::path& destinati
 std::string HmacSha256(const std::string& key, const std::string& value);
 fs::path ExecutableDirectory();
 fs::path ExecutablePath();
+// RENDERMESH_DATA_DIR, or %LOCALAPPDATA%\RenderMesh.
 fs::path DefaultDataDirectory();
 bool IsNewerAppVersion(const std::string& candidate, const std::string& current);
 double IdleSeconds();
@@ -181,6 +188,12 @@ struct Config {
         return storageMode == "nas" && !sharedLibraryId.empty() && !sharedLibraryPath.empty();
     }
 };
+
+const RenderSoftwareProfile* FindRenderSoftwareProfile(
+    const Config& config, const std::string& profileId);
+// Removes a profile and selects its neighbour; the last profile stays.
+bool RemoveRenderSoftwareProfile(Config& config, const std::string& profileId,
+                                 std::wstring& removedName, std::wstring& error);
 
 class ConfigStore {
 public:
@@ -567,6 +580,8 @@ struct LibraryStatus;
 // True when the peer can take part in this job: it accepts project copies, or,
 // for a job of the shared NAS library, it is connected to the same library.
 bool PeerAcceptsJob(const RenderJob& job, const Peer& peer);
+// Why a computer cannot take part in this job; empty when it can.
+std::wstring PeerJobProblem(const RenderJob& job, const Peer& peer);
 
 class NodeApp {
 public:
@@ -647,6 +662,21 @@ public:
     std::wstring SourceChangeNotice(const std::string& jobId) const;
     // Folder that will receive the images of a library job.
     fs::path PlannedOutputDirectory(const RenderJob& job, const fs::path& parent = {}) const;
+
+    // Operations of the process around the node: the desktop window or `serve`
+    // installs them for the local control API. They run on a server thread.
+    struct HostHooks {
+        // Saves settings, including the Windows auto-start entry.
+        std::function<bool(Config, std::wstring&)> applySettings;
+        // Settings were changed through the API; refresh what is on screen.
+        std::function<void()> settingsChanged;
+        // Starts to move the project storage. The result goes to
+        // storage-move.json, because the node is stopped meanwhile.
+        std::function<bool(const fs::path&, std::wstring&)> moveStorage;
+        // Installs a verified download and ends this process.
+        std::function<bool(const UpdateOffer&, const fs::path&, std::wstring&)> installUpdate;
+    };
+    void SetHostHooks(HostHooks hooks);
 
     // In-process transport test seam. Production peers still come from UDP discovery.
     void InjectPeerForTest(Peer peer);

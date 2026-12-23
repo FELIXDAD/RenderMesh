@@ -510,6 +510,67 @@ bool WriteLibraryNodeRecord(const SharedLibrary& library, const std::string& nod
     return false;
 }
 
+std::vector<LibraryNodeRecord> ReadLibraryNodeRecords(const SharedLibrary& library) {
+    std::vector<LibraryNodeRecord> records;
+    std::error_code error;
+    for (const auto& entry : fs::directory_iterator(library.root / L"nodes", error)) {
+        if (entry.path().extension() != L".json" || records.size() >= 1000) continue;
+        std::string text;
+        DWORD code = ERROR_SUCCESS;
+        if (!ReadSmallFile(entry.path(), text, code)) continue;
+        const json value = json::parse(text, nullptr, false);
+        if (!value.is_object()) continue;
+        try {
+            records.push_back({value.value("node_id", ""), value.value("name", ""),
+                               value.value("version", ""), value.value("seen_at", int64_t{0})});
+        } catch (...) {
+        }
+    }
+    std::sort(records.begin(), records.end(), [](const auto& left, const auto& right) {
+        return left.seenAt > right.seenAt;
+    });
+    return records;
+}
+
+bool CheckLibraryFolder(const fs::path& folder, LibraryFolderCheck& result,
+                        std::wstring& error) {
+    const auto network = ToNetworkPath(folder);
+    if (!network) {
+        error = L"所选位置在本机硬盘上，其他电脑读不到：" + folder.wstring();
+        return false;
+    }
+    result.path = *network;
+    const DWORD attributes = GetFileAttributesW(network->c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        error = L"无法打开 NAS 文件夹 " + network->wstring() + L"：" +
+            DescribeNetworkError(attributes == INVALID_FILE_ATTRIBUTES ? GetLastError()
+                                                                       : ERROR_PATH_NOT_FOUND);
+        return false;
+    }
+    const DWORD marker = ReadMarker(*network, result.libraryId);
+    if (marker != ERROR_SUCCESS && !IsMissing(marker)) {
+        error = L"无法读取 NAS 文件夹 " + network->wstring() + L"：" +
+            (marker == ERROR_INVALID_DATA ? L"共享库标识损坏或版本更新"
+                                          : DescribeNetworkError(marker));
+        return false;
+    }
+    const fs::path probe = *network / Utf8ToWide(".rendermesh-check-" + NewRandomHex(6));
+    DWORD code = ERROR_SUCCESS;
+    {
+        File file = File::Create(probe);
+        if (!file || !file.Write("check")) code = GetLastError();
+    }
+    DeleteFileW(probe.c_str());
+    if (code != ERROR_SUCCESS) {
+        error = L"NAS 文件夹不能写入 " + network->wstring() + L"：" + DescribeNetworkError(code);
+        return false;
+    }
+    ULARGE_INTEGER available{};
+    if (GetDiskFreeSpaceExW(network->c_str(), &available, nullptr, nullptr))
+        result.freeBytes = available.QuadPart;
+    return true;
+}
+
 // ---------------------------------------------------------------- manifest
 
 bool FileStamp::Matches(const FileStamp& other) const {
