@@ -512,7 +512,7 @@ uploading → ready → testing → test_completed → rendering → completed
 
 出错时进入 `upload_failed`、`test_failed` 或 `failed`，停止后进入 `stopped`。帧状态有 `pending`、`dispatching`、`queued`、`rendering`、`completed`、`failed` 和 `stopped`。
 
-NAS 断开时任务保持原来的状态，帧停在 `pending`，恢复后自动继续；用 `storage` 查看共享库是否在线。
+NAS 断开时任务保持原来的状态，帧停在 `pending`，恢复后自动继续。`storage` 的 `library.state` 有 `checking`（正在连接）、`online`、`offline`（NAS 或网络不可用）、`missing`（NAS 正常，但共享库文件夹被移动或改名）、`read_only`、`low_space`（不足 1 GB）和 `wrong_library`（那里换成了另一个共享库），`message` 是中文说明。
 
 ## 退出码和常见错误
 

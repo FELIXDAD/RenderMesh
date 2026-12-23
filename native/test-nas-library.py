@@ -345,11 +345,27 @@ def part_changed(farm):
 
 def part_outage(farm):
     key = farm.submit('outage')['id']
-    farm.test(key, 10)
+    farm.test(key, 12)
     farm.origin.run('start', key)
+    # What the nodes do at the moment of the outage is a matter of chance:
+    # opening the project, rendering, saving or publishing. Try three times.
+    for number, frames in enumerate((1, 3, 6), 1):
+        log(f'outage {number}')
+        library_goes_away(farm, key, frames, number == 1)
+    job = farm.wait(key, {'completed', 'failed'})
+    check(job['stage'] == 'completed', 'the job continues by itself and completes', job)
+    for frame in job['frames']:
+        check_picture(frame['output'])
+    farm.no_local_copies()
+
+
+def library_goes_away(farm, key, frames, thorough):
     deadline = time.time() + 120
-    while farm.job(key)['frames_completed'] < 2 and time.time() < deadline:
-        time.sleep(0.2)
+    while farm.job(key)['frames_completed'] < frames and time.time() < deadline:
+        time.sleep(0.1)
+    time.sleep(random.random() * 2)
+    if farm.job(key)['stage'] == 'completed':
+        raise SystemExit('FAILED: the job was complete before the outage; use more frames')
     away = farm.library + '-away'
     for attempt in range(200):
         try:
@@ -368,22 +384,24 @@ def part_outage(farm):
             time.sleep(0.5)
         check(state['state'] != 'online' and state['message'], 'the outage is reported', state)
         log('message: ' + state['message'])
-        time.sleep(12)
+        gone = time.time() + 15
+        while os.path.exists(farm.library) and time.time() < gone:
+            time.sleep(0.5)
+        check(not os.path.exists(farm.library), 'nothing stays in the old place',
+              tree(farm.library))
+        time.sleep(8 if thorough else 1)
         job = farm.job(key)
         check(job['stage'] == 'rendering' and job['frames_failed'] == 0,
-              f'the job waits; {job["frames_completed"]} of 10 frames are complete', job)
+              f'the job waits; {job["frames_completed"]} of 12 frames are complete', job)
+        if not thorough:
+            return
         refused = farm.origin.run('submit', os.path.join(farm.nas, 'shot', 'shot.blend'), expect=1)
         log('new submission: ' + refused['error'])
-        check(not os.path.exists(farm.library), 'nothing was written to the old place')
+        check(not os.path.exists(farm.library), 'nothing was written to the old place later')
         farm.no_local_copies()
     finally:
         os.rename(away, farm.library)
-    log('the library folder is back')
-    job = farm.wait(key, {'completed', 'failed'})
-    check(job['stage'] == 'completed', 'the job continues by itself and completes', job)
-    for frame in job['frames']:
-        check_picture(frame['output'])
-    farm.no_local_copies()
+        log('the library folder is back')
 
 
 def main():

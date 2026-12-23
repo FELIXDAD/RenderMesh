@@ -51,7 +51,8 @@ enum class LibraryHealth {
     Disabled,      // local mode
     Checking,      // no answer yet
     Online,
-    Offline,       // server, share or folder is not reachable
+    Offline,       // server or share is not reachable
+    Missing,       // the NAS answers, but the library folder is not there
     WrongLibrary,  // the folder now contains a different library
     ReadOnly,      // no permission to write
     LowSpace,

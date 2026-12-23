@@ -1845,6 +1845,7 @@ const char* LibraryHealthName(LibraryHealth health) {
         case LibraryHealth::Checking: return "checking";
         case LibraryHealth::Online: return "online";
         case LibraryHealth::Offline: return "offline";
+        case LibraryHealth::Missing: return "missing";
         case LibraryHealth::WrongLibrary: return "wrong_library";
         case LibraryHealth::ReadOnly: return "read_only";
         case LibraryHealth::LowSpace: return "low_space";
@@ -7146,14 +7147,22 @@ struct NodeApp::Impl {
     // NAS; the origin only receives their names and moves them.
     bool DeliverLibraryFrame(const WorkItem& item, LibraryFrameResult result) {
         std::wstring message;
-        // While the NAS is away the finished image waits in the work folder.
+        // While the NAS is away the finished image waits in the work folder. When
+        // only the library folder was moved, do not wait: the package must end,
+        // so that its files leave the old place and the folder can come back.
+        auto moved = [&] {
+            return CurrentLibraryStatus().health == LibraryHealth::Missing;
+        };
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
         if (!item.remote) {
             for (;;) {
                 const int status = CommitLibraryFrame(result, message);
                 if (status != 503) return status == 200;
-                if (stopRequested.load() || std::chrono::steady_clock::now() >= deadline) break;
-                for (int step = 0; step < 30 && !stopRequested.load(); ++step) Sleep(100);
+                if (stopRequested.load() || moved() ||
+                    std::chrono::steady_clock::now() >= deadline)
+                    break;
+                for (int step = 0; step < 30 && !stopRequested.load() && !moved(); ++step)
+                    Sleep(100);
             }
             result.outcome = LibraryOutcome::Unavailable;
             result.error = WideToUtf8(message);
@@ -7188,9 +7197,9 @@ struct NodeApp::Impl {
                            std::to_string(response->status) + " " + response->body);
                 return false;
             }
-            if (std::chrono::steady_clock::now() >= deadline) break;
+            if (moved() || std::chrono::steady_clock::now() >= deadline) break;
             for (int step = 0; step < std::min(50, 10 * (attempt + 1)) &&
-                 !stopRequested.load(); ++step)
+                 !stopRequested.load() && !moved(); ++step)
                 Sleep(100);
         }
         LogWarning("library result could not be delivered; task=" + result.taskId);
@@ -7332,6 +7341,19 @@ struct NodeApp::Impl {
             RenderPackageResult result;
             std::atomic<bool> finishCurrentThenStop = false;
             bool rendered = false;
+            // Blender would create the folders of a moved library again for its
+            // next image. End it at once in that case; a short network outage
+            // does not end it.
+            std::atomic<bool> packageStop = false;
+            std::atomic<bool> packageDone = false;
+            std::thread watcher([&] {
+                while (!packageDone.load()) {
+                    if (stopRequested.load() ||
+                        CurrentLibraryStatus().health == LibraryHealth::Missing)
+                        packageStop = true;
+                    Sleep(100);
+                }
+            });
 #ifdef RM_DEV_TOOLS
             if (owner->mockRenderer_) {
                 rendered = true;
@@ -7383,7 +7405,7 @@ struct NodeApp::Impl {
                 request.outputExtension = item.outputExtension;
                 request.outputs = item.compositorOutputs;
                 request.stopAfterCurrentOnActivity = item.remote;
-                request.stop = &stopRequested;
+                request.stop = &packageStop;
                 request.finishCurrentThenStop = &finishCurrentThenStop;
                 request.abortBeforeFirstFrame = abortBeforeFirstFrame.get();
                 request.frameStarted = frameStarted;
@@ -7391,6 +7413,8 @@ struct NodeApp::Impl {
                 request.frameLogUpdated = frameLog;
                 rendered = adapter->RenderPackage(request, result);
             }
+            packageDone = true;
+            watcher.join();
             if (rest == LibraryOutcome::Failed && reportedFrames.size() < item.frames.size()) {
                 restError = result.error;
                 if (stopRequested.load() || finishCurrentThenStop.load()) {

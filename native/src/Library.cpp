@@ -457,7 +457,7 @@ LibraryStatus ProbeLibrary(const SharedLibrary& library) {
     std::string id;
     const DWORD code = ReadMarker(library.root, id);
     if (code != ERROR_SUCCESS) {
-        status.health = LibraryHealth::Offline;
+        status.health = IsMissing(code) ? LibraryHealth::Missing : LibraryHealth::Offline;
         if (IsMissing(code))
             status.message = L"NAS 上找不到共享库 " + library.root.wstring() +
                 L"（文件夹可能被移动或改名）";

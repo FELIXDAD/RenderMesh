@@ -26,7 +26,10 @@ $background = [ordered]@{
     'self-test' = @($dev, @('--self-test', '--no-dialog', '--report', (Join-Path $results 'self-test.report.txt')))
     'nas-main' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'main'))
     'nas-changed' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'changed'))
+    # Three farms at once: the moment of an outage is a matter of chance.
     'nas-outage' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
+    'nas-outage-2' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
+    'nas-outage-3' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
     'cli-manual' = @($Python, @((Join-Path $native 'test-cli-manual.py'),
         (Join-Path $native 'build\test-901\RenderMesh-dev.exe'),
         (Join-Path $native 'build\test-902\RenderMesh-dev.exe'), $Blender, $NasFolder, $LocalFolder))
