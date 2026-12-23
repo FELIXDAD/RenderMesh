@@ -1,0 +1,55 @@
+RenderMesh 0.3.0 — macOS（Apple 芯片）快速指南
+=============================================
+
+用途
+把 Blender 动画分给局域网内的空闲电脑渲染，再收回图像。
+可以与 Windows 版在同一个匹配 ID 下互相派发任务。
+
+项目：https://github.com/FELIXDAD/RenderMesh
+Mac 说明：https://github.com/FELIXDAD/RenderMesh/blob/main/docs/MACOS.md
+完整指南：https://github.com/FELIXDAD/RenderMesh/blob/main/docs/USER_GUIDE.md
+
+1. 首次打开
+-----------
+需要 Apple 芯片和 macOS 14 或更高版本。
+把 RenderMesh.app 拖到“应用程序”文件夹，再双击打开。
+程序没有 Apple 公证。第一次打开被拦截时：
+  系统设置 → 隐私与安全性 → RenderMesh → 仍要打开
+允许“查找本地网络上的设备”，否则看不到其他电脑。
+
+2. Blender
+----------
+没有找到 Blender 时会打开设置窗口。
+可以选择已有的 Blender.app，或从 blender.org 下载。
+各台电脑的 Blender 主、次版本要相同。
+
+3. 连接电脑
+-----------
+给各台电脑填写相同的六位匹配 ID。
+在提供算力的电脑上开启“共享本机算力”。
+电脑空闲达到设定时间（默认 3 分钟）后接收任务。
+默认端口为 UDP 8390 和 TCP 8391，只用于可信局域网。
+
+4. 渲染
+-------
+把 .blend 拖到窗口，等待检查和同步。
+设置帧范围和测试帧，先渲染测试帧。
+检查图像后，点按“全速渲染”。
+提交电脑在渲染期间保持运行；关闭窗口后程序留在菜单栏。
+
+5. 需要知道的事
+---------------
+首次使用 Cycles GPU 时 Blender 要编译 Metal 内核，第一帧可能需要几分钟。
+Mac 与 Windows 混合渲染同一段动画，画面可能有细微差异。
+  对一致性要求高的镜头，请在“渲染主机”里只保留同一种系统。
+工程中的 Windows 盘符输出路径会改到工程旁的 RenderMesh Output 文件夹。
+Mac 版不接收局域网更新，请从发布页下载新版本并替换。
+
+6. 数据
+-------
+~/Library/Application Support/RenderMesh
+config.json 含凭证，不要公开上传。
+
+Copyright 2026 RenderMesh contributors
+Apache-2.0；完整许可见 LICENSE。
+第三方许可见 THIRD_PARTY_NOTICES.md。

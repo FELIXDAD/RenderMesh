@@ -13,6 +13,10 @@
 - 多文件结果包中的路径必须是无 `..`、盘符或反斜杠的相对逻辑路径；Origin 仅把主输出映射到本机预检记录的帧路径，把合成器输出映射到已记录 File Output 节点目录。所有文件先按 attempt token 暂存并再次验证租约，再带旧文件备份/回滚地发布。
 - 同级 `tex` 目录使用独立的 `RMPKG1` 工程包格式，包内只允许唯一的 `source.blend` 和 `tex/` 下的安全相对路径；除盘符、`..`、反斜杠外，还拒绝 Windows 会归一化的尾随空格/句点、保留设备名、ADS 冒号和非法字符。接收端在创建文件前按路径组件再次确认最终目标严格位于临时解包根目录内，并限制条目数、单项与总大小；创建端同时拒绝重解析点/符号链接。工程包整体仍以 SHA-256 作为缓存键，旧节点不会接收该类任务。
 - 局域网更新只接受已经通过匹配 ID 绑定、直接 `/health` 与新鲜 `/v1/prove` 挑战的节点。更新清单包含版本、字节数、EXE SHA-256 和内部集群凭证 HMAC；JSON 必须是字段类型完整的对象，线程入口会兜住异常，关闭程序会取消后续节点扫描。下载再次校验响应头、实际长度、SHA-256 与 PE 类型。目标目录同卷暂存后，从已验证的新 EXE 复制 AppData 独立助手；助手等待旧进程退出，对短暂共享/锁冲突执行最长 15 秒重试，再以 `ReplaceFileW` 同时发布新 EXE 和生成 `.previous`。替换前失败会重新启动原版本；新程序无法启动或五秒内异常退出时以相同原子替换回滚。该机制不等于公开代码签名，只应用于可信公司 LAN，正式全公司分发仍建议使用企业证书签名。
+- macOS 节点不接收、不安装也不提供局域网更新包：两个更新接口在通过凭证校验后返回 404，客户端代码不请求清单，下载入口直接拒绝。Windows EXE 因此不会到达 Mac，Mac 程序也不会到达 Windows 节点。
+- macOS 版使用系统接口：随机数取自 `SecRandomCopyBytes`，SHA-256 与 HMAC 使用 CommonCrypto。新建的数据目录权限为 0700，含凭证的 `config.json` 以 0600 创建后原子替换；只有当前用户和管理员可读，与 `%LOCALAPPDATA%` 的边界相同。
+- macOS 版当前为 ad hoc 签名、未公证。首次打开需要用户在系统设置中放行；分发时应同时公布 ZIP 的 SHA-256，正式部署建议使用 Developer ID 签名并公证。
+- macOS 的 Blender 安装使用同一官方目录和 SHA-256 清单，并要求磁盘映像内的 `Blender.app` 通过 Blender Foundation 开发者团队的代码签名验证，之后才移入“应用程序”文件夹。
 - Blender 下载器只从 `https://mirror.blender.org/release/` 读取版本目录和 Windows x64 MSI 入口，并从同一官方版本目录取得 SHA-256 清单；LTS 标签从 `https://www.blender.org/download/lts/` 读取。初始地址拒绝非 HTTPS 和非 Blender 官方主机；官方入口为大文件选择地区镜像时只允许继续使用 HTTPS，最终 MSI 必须与官方 SHA-256 清单完全一致。MSI 支持断点续传，完整长度与哈希匹配后才交给 Windows Installer。安装界面仍由 Blender 官方 MSI 提供，RenderMesh 不执行静默提权或绕过系统安装确认。
 - 命令行使用 `/v5/local/status`、`/v5/local/jobs`、`/v5/local/job` 和 `/v5/local/job-action` 本机控制接口。节点只在请求来源地址为 `127.0.0.1` 且 `X-RM-Local-Token` 以常量时间比较等于本机 `config.json` 的内部集群凭证时处理这些请求，其余情况返回 401；凭证不会出现在命令行参数或输出中。能读取当前用户 `%LOCALAPPDATA%\RenderMesh\config.json` 的本机进程等同于该用户，可以通过这些接口提交、停止或删除任务；这与该用户直接操作桌面程序的权限边界相同。`inspect` 在命令进程内运行，不经过节点。
 - 任务/结果上传的 socket 阻塞等待上限为 5 秒，数据提供器、大文件打包/解包/发布循环都检查退出信号；Blender 预检、兼容性检查和正式渲染也支持中止。

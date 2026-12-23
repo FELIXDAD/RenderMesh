@@ -1,6 +1,6 @@
 # 开发与构建
 
-RenderMesh 使用 C++20 和 Windows 原生 API。当前构建目标为 Windows x64。
+RenderMesh 使用 C++20。构建目标为 Windows x64 和 Apple 芯片 macOS；第 1–5 节说明 Windows，第 6 节说明 macOS。
 
 ## 1. 准备环境
 
@@ -102,16 +102,61 @@ ZIP 包含 `RenderMesh.exe`、中文快速指南、项目许可证和第三方�
 
 当前默认产物为 `dist/RenderMesh-0.3.0.exe` 和 `dist/RenderMesh-Windows-x64-0.3.0.zip`。发布到 GitHub Releases，不放入源码提交。
 
-## 6. 代码目录
+## 6. macOS
+
+### 构建
+
+需要 Apple 芯片 Mac 和 Xcode Command Line Tools，不需要完整的 Xcode。macOS 27 SDK 中的 SwiftUI 使用只随 Xcode 提供的宏插件；Command Line Tools 环境下，构建脚本自动选用其中的 macOS 26 SDK 编译 Swift 部分。
+
+```bash
+native/mac/build.sh              # native/build/mac/Release/RenderMesh.app
+native/mac/build.sh --dev-tools  # Release-dev，含内置自检
+native/mac/build.sh --dist       # 另外生成 dist/RenderMesh-macOS-arm64-<版本>.zip
+```
+
+默认使用 ad hoc 签名。有 Developer ID 证书时设置 `RENDERMESH_SIGN_IDENTITY`，脚本会启用 hardened runtime 和时间戳；公证需要另行使用 `notarytool` 提交。
+
+### 测试
+
+```bash
+app=native/build/mac/Release-dev/RenderMesh.app/Contents/MacOS/RenderMesh
+$app --self-test                                            # 核心自检与平台层自检
+python3 native/test-cli-import.py $app <Blender.app>/Contents/MacOS/Blender
+python3 native/test-mac-farm.py $app <Blender.app> render   # 双节点真实渲染
+python3 native/test-mac-farm.py $app <Blender.app> recovery # 恢复使用、节点崩溃
+```
+
+`test-mac-farm.py` 使用临时数据目录、随机端口和随机匹配 ID，不会加入真实集群。两个场景互不依赖，可以同时运行。第一次使用 Cycles GPU 前先在 Blender 中渲染一帧，等 Metal 内核编译完成。
+
+开发版支持 `RENDERMESH_TEST_IDLE_SECONDS`（秒数或文件路径）、`RENDERMESH_TEST_CPU`、`RENDERMESH_TEST_LOGIN` 和 `--open-view`，用于自动化检查；发布版不包含这些入口。
+
+### 在 Mac 上检查 Windows 目标
+
+修改 `native/src` 后，两种系统都要能编译。把 llvm-mingw 20260616 的 `ucrt-macos-universal` 包解压到 `tools/`，然后运行：
+
+```bash
+native/build-mac.sh --dev-tools
+```
+
+这个脚本在 Mac 上交叉编译 **Windows EXE**。它只证明能够编译，自检和界面测试仍需在 Windows 上运行。
+
+系统调用只写在 `Platform.hpp` 的两份实现中，不要在共用文件里直接调用 Win32 或 macOS API。
+
+## 7. 代码目录
 
 | 路径 | 职责 |
 | --- | --- |
-| `native/src/Core.*` | 配置、数据类型、文件、哈希和公共逻辑 |
+| `native/src/Core.*` | 配置、数据类型和公共逻辑 |
+| `native/src/Platform.hpp`、`Sockets.hpp` | 系统服务接口 |
+| `native/src/PlatformWindows.cpp` | 上述接口的 Windows 实现 |
+| `native/mac/PlatformMac.mm` | 上述接口的 macOS 实现 |
+| `native/mac/app/`、`Bridge.*` | macOS 界面及其与核心的连接 |
+| `native/src/BlenderCatalog.*` | 官方 Blender 版本目录解析 |
 | `native/src/Http.*` | HTTP/1.1 客户端与服务端 |
 | `native/src/Node.cpp` | 节点发现、任务调度、传输、缓存、持久化和更新 |
 | `native/src/Render.hpp` | 渲染软件适配器接口 |
 | `native/src/BlenderAdapter.cpp` | Blender 检查、打包、渲染和预览 |
-| `native/src/BlenderInstaller.*` | 官方 Blender 版本查询和 MSI 下载 |
+| `native/src/BlenderInstaller.*` | Windows 的 MSI 下载和安装 |
 | `native/src/Cli.*` | 用户命令行和本机控制请求 |
 | `native/src/UiModel.*` | 界面状态投影 |
 | `native/src/WinMain.cpp` | 原生窗口、交互、托盘和程序入口 |
@@ -120,7 +165,7 @@ ZIP 包含 `RenderMesh.exe`、中文快速指南、项目许可证和第三方�
 
 实现细节见 [架构](ARCHITECTURE.md)。
 
-## 7. 提交改动
+## 8. 提交改动
 
 先确认要修复的行为和复现条件。保持改动聚焦，更新受影响的说明，并运行与改动有关的检查。PR 说明应包含最终行为、复现或使用步骤和验证结果。
 

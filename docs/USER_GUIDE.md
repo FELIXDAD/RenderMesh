@@ -1,6 +1,6 @@
 # RenderMesh 使用指南
 
-适用于 **0.3.0 / Windows x64**。命令行操作见 [CLI 指南](CLI.md)，下载见 [Releases](https://github.com/FELIXDAD/RenderMesh/releases/latest)。
+适用于 **0.3.0**，界面和安装步骤以 Windows x64 为准。Mac 用户先读 [macOS 版说明](MACOS.md)。命令行操作见 [CLI 指南](CLI.md)，下载见 [Releases](https://github.com/FELIXDAD/RenderMesh/releases/latest)。
 
 ## 1. 认识三个名称
 
@@ -25,7 +25,7 @@ RenderMesh 本身无需安装，也不需要管理员权限。Blender 的 MSI �
 - 选择“手动指定…”，定位到 `blender.exe`。同目录的 `blender-launcher.exe` 也会被规范化为实际 Blender 路径。
 - 选择“安装 / 切换 Blender 版本”，读取官方 MSI 列表，选择版本并下载。校验通过后启动官方安装程序。
 
-提交电脑和工作电脑应使用相同的 Blender 主、次版本。例如，5.2.x 工程应使用 5.2.x 工作电脑。需要第三方插件的工程，还应在各工作电脑准备相同插件环境。RenderMesh 不自动安装或比较工程插件。
+提交电脑和工作电脑应使用相同的 Blender 主、次版本。例如，5.2.x 工程应使用 5.2.x 工作电脑。需要第三方插件的工程，还应在各工作电脑准备相同插件环境。Mac 和 Windows 可以一起渲染，但同一段动画的画面可能有细微差异；对一致性要求高的镜头，请只保留同一种系统的渲染主机，见 [macOS 版说明](MACOS.md#3-mac-与-windows-一起渲染)。RenderMesh 不自动安装或比较工程插件。
 
 ## 3. 连接两台或更多电脑
 
@@ -154,7 +154,7 @@ shot010/
 
 从 [Releases](https://github.com/FELIXDAD/RenderMesh/releases/latest) 下载新版本。停止任务并退出 RenderMesh 后，替换程序文件。保留数据目录。
 
-同一匹配组内的节点也可以发现其他已认证节点上的新版本。看到更新提示后选择“立即更新”，程序会校验、替换并重启。局域网更新依赖对同组电脑的信任。
+同一匹配组内的 Windows 节点也可以发现其他已认证 Windows 节点上的新版本。看到更新提示后选择“立即更新”，程序会校验、替换并重启。局域网更新依赖对同组电脑的信任。
 
 建议同一组电脑统一使用当前版本。
 

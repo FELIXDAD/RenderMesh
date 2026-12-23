@@ -13,6 +13,29 @@
 
 以下保留各版本的历史验证记录。
 
+## macOS 版验证（2026-12-23）
+
+环境：Apple M6，macOS 27.0，Command Line Tools，Blender 5.2.6 LTS 官方 arm64 版。
+
+**实际运行并通过**
+
+- 内置自检（配置、包调度、缓存、传输、双节点模拟渲染、停止栅栏、掉线重派）与 macOS 平台自检（文本与文件名、哈希向量、文件权限、进程组结束、崩溃后清理、跨进程帧锁）。
+- `test-cli-import.py`：输出 `CLI_IMPORT_OK`。
+- `test-mac-farm.py render`：两个隔离节点自动发现、配对。Cycles GPU 工程由 Metal 渲染，日志确认没有启用 CPU 设备；带盘符输出、File Output、反斜杠路径和分解形式文件名的“Windows 工程”完整收回结果；Eevee 工程通过；更新接口返回 404。
+- `test-mac-farm.py recovery`：工作节点恢复使用后交回当前帧和其余帧；强制结束工作节点后 Blender 不残留，任务由提交节点完成。
+- 桌面程序：导入、测试帧、完整渲染、停止、恢复、EXR 预览、渲染主机、日志、设置、混合系统提醒、关闭与重新打开、静默启动、退出。
+- Blender 下载：断点续传、SHA-256、签名校验和安装（安装到测试目录）。
+
+**只验证了编译**
+
+- Windows 目标在改动共用源码后，用 llvm-mingw 20260616 在 Mac 上编译并链接成功；没有在 Windows 上运行。
+
+**尚未验证**
+
+- Mac 与真实 Windows 0.3.0 节点互相发现、派发和回传。
+- 系统登录项在真实登录时的启动，笔记本的电池与合盖行为，macOS 14–26，多用户与企业网络。
+- 本机首次编译 Cycles 的 Metal 内核用时约 6–7 分钟（同时有其他负载），之后不再编译。
+
 ## 原生程序自检
 
 `RenderMesh-dev.exe --self-test --no-dialog` 返回 0（0.3.0 起自检只编入 `-DevTools` 构建，分发的 `RenderMesh.exe` 不含自检代码），覆盖：
