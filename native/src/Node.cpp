@@ -1554,6 +1554,7 @@ std::map<std::string, fs::path> PublishedArtifactPaths(
 // failure restores the previous files and puts the sources back for a retry.
 // `unavailable` tells that the NAS is away and the same call can work later.
 bool PublishLibraryFiles(
+    const SharedLibrary& library,
     const std::vector<std::pair<fs::path, fs::path>>& files, const fs::path& outputFolder,
     const std::string& lease, std::wstring& error, bool& unavailable,
     std::atomic<bool>* cancel) {
@@ -1601,8 +1602,14 @@ bool PublishLibraryFiles(
     }
     for (const auto& [source, destination] : files) {
         if (cancel && cancel->load()) return fail(L"结果发布已取消");
-        std::error_code folderError;
-        fs::create_directories(destination.parent_path(), folderError);
+        // Folders of the compositor, one level at a time below the job folder:
+        // when somebody moves the library now, its old tree must not come back.
+        std::vector<fs::path> folders;
+        for (fs::path folder = destination.parent_path();
+             folder != outputFolder && folder.has_relative_path(); folder = folder.parent_path())
+            folders.push_back(folder);
+        for (auto folder = folders.rbegin(); folder != folders.rend(); ++folder)
+            CreateDirectoryW(folder->c_str(), nullptr);
         Publication publication{source, destination, destination, destination};
         publication.temporary += Utf8ToWide(".rendermesh-" + lease + ".tmp");
         publication.backup += Utf8ToWide(".rendermesh-" + lease + ".bak");
@@ -1634,6 +1641,16 @@ bool PublishLibraryFiles(
             return fail(L"无法发布渲染结果 " + publication.destination.wstring() + L"：" +
                         DescribeNetworkError(code));
         publication.published = true;
+    }
+    // The library moved meanwhile: these images are in a place that nobody
+    // looks at. Take them back and wait, as for every other outage.
+    if (LibraryMoved(library)) {
+        code = ERROR_PATH_NOT_FOUND;
+        unavailable = true;
+        fail(L"NAS 共享库在保存结果时被移动或改名：" + library.root.wstring());
+        for (const auto& publication : publications)
+            RemoveStrayLibraryFolders(library, publication.destination.parent_path());
+        return false;
     }
     for (const auto& publication : publications)
         if (publication.hadBackup) DeleteFileW(publication.backup.c_str());
@@ -2362,6 +2379,7 @@ struct NodeApp::Impl {
         const bool remote = !result.attemptToken.empty();
         std::string jobId;
         fs::path outputFolder;
+        SharedLibrary library;
         std::vector<std::pair<fs::path, fs::path>> files;
         std::map<std::string, fs::path> artifacts;
         auto findFrame = [&](RenderJob*& job, FrameTask*& frame) {
@@ -2396,6 +2414,7 @@ struct NodeApp::Impl {
                 return 200;
             if (!leaseIsCurrent(*frame) || publishingTasks.contains(result.taskId)) return 409;
             jobId = job->id;
+            library = LibraryAt(job->libraryRoot, job->libraryId);
             outputFolder = job->outputDirectory;
             if (publish) {
                 bool primary = false;
@@ -2419,7 +2438,7 @@ struct NodeApp::Impl {
         if (publish) {
             auto cancelled = JobCancellation(jobId);
             const std::string lease = remote ? result.attemptToken : result.packageId;
-            published = PublishLibraryFiles(files, outputFolder, lease, publishError, outage,
+            published = PublishLibraryFiles(library, files, outputFolder, lease, publishError, outage,
                                             cancelled.get());
             outage = !published && !cancelled->load() && outage;
         }

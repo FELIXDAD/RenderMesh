@@ -84,7 +84,7 @@ python .\native\test-cli-import.py .\native\build\Release\RenderMesh.exe "C:\Pro
 python .\native\test-nas-library.py .\native\build\Release\RenderMesh-dev.exe "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" Z:\_RenderMesh_test D:\RenderMeshTest main
 ```
 
-最后一个参数为 `main`、`changed`（素材被修改）或 `outage`（NAS 断开），三项可以同时运行。`native/test-nas-windows.ps1` 一次运行全部检查。
+最后一个参数为 `main`、`changed`（素材被修改）或 `outage`（NAS 断开），三项可以同时运行。`native/test-nas-windows.ps1` 一次运行全部后台检查，不打开窗口；加 `-Desktop` 才运行会弹出窗口的界面检查，不要在有人使用的电脑上加。
 
 `native/test-cli-manual.py` 按顺序执行 [CLI 指南](CLI.md) 里的每段示例，并核对手册与 `help` 是否一致。它需要两个数字版本号的构建来真正安装一次局域网更新，用 `native/build-mac.sh --dev-tools --test-version 0.3.901 --output-dir native/build/test-901` 生成。这些测试使用开发版，因为只有开发版支持环境变量 `RENDERMESH_TEST_IDLE`：设置后把电脑当作空闲，有人在用电脑时也能测试。`docs/CLI.md` 作为资源编进 EXE，`-help` 直接显示它，所以改手册后要重新编译。修改命令行时要同时更新手册和 `Cli.cpp` 的帮助文本。
 

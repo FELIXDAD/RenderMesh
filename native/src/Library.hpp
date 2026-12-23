@@ -107,6 +107,9 @@ bool OpenOrCreateLibrary(const fs::path& folder, const std::string& createdBy,
 // Reads the identity file and the free space. Can block while SMB waits for a
 // server that does not answer; call it from a background thread.
 LibraryStatus ProbeLibrary(const SharedLibrary& library);
+// Somebody moved or renamed the library, or put another one in its place. False
+// when the NAS does not answer: then nobody knows.
+bool LibraryMoved(const SharedLibrary& library);
 // Writes nodes/<node-id>.json; doubles as the write permission test.
 bool WriteLibraryNodeRecord(const SharedLibrary& library, const std::string& nodeId,
                             const std::string& nodeName, std::wstring& error);

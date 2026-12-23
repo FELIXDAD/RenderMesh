@@ -255,8 +255,11 @@ class Farm:
 
     def add(self, project, name, frames, test):
         key = self.origin.run('submit', project, '--name', name, '--wait')['job']['id']
-        self.origin.run('test', key, '--frames', frames, '--package', '2', '--test-frames', test)
+        self.begin(key, frames, test)
         return key
+
+    def begin(self, key, frames, test):
+        self.origin.run('test', key, '--frames', frames, '--package', '2', '--test-frames', test)
 
     def no_local_copies(self):
         for node in (self.origin, self.worker):
@@ -396,16 +399,21 @@ def part_queue(farm, reproduce=False):
         check(job['stage'] == 'test_completed', f'{job["name"]}: the test frames are complete', job)
     # The other computer stops sharing: the reason is visible, and a job that
     # this computer may render alone goes on.
+    third, fourth = (farm.origin.run('submit', zero, '--name', name, '--wait')['job']['id']
+                     for name in ('waits', 'goes on'))
     farm.worker.run('settings', 'set', '--share', 'off')
-    time.sleep(8)
-    third = farm.add(zero, 'waits', '0-4', '0,1')
-    fourth = farm.add(os.path.join(farm.nas, 'shot', 'shot.blend'), 'goes on', '1-4', '1')
+    deadline = time.time() + 30
+    while farm.origin.run('peers')['peers'][0]['share'] and time.time() < deadline:
+        time.sleep(0.5)
+    farm.begin(third, '0-4', '0,1')
     farm.origin.run('workers', fourth, '--remove', 'NAS-WORKER')
+    farm.begin(fourth, '0-4', '1')
     job = farm.wait(fourth, {'test_completed', 'test_failed'}, 90)
     check(job['stage'] == 'test_completed', 'a job behind a waiting job is rendered', job)
     waiting = farm.job(third)
     check(waiting['stage'] == 'testing' and '共享' in waiting['waiting'],
-          'the job tells why it waits', waiting['waiting'])
+          'the job tells why it waits', waiting)
+    log('reason: ' + waiting['waiting'])
     rows = farm.origin.run('workers', third)['workers']
     check(rows[0]['dispatch'] == 'unavailable' and rows[0]['dispatch_detail'],
           '"workers" tells the reason for each computer', rows)
@@ -424,10 +432,17 @@ def part_versions(farm):
         handle.setsampwidth(2)
         handle.setframerate(8000)
         handle.writeframes(b'\0\0' * 8000)
+    # A packed texture keeps the old path of the artist's computer.
+    packed = os.path.join(farm.local, 'only here', 'packed.png')
+    os.makedirs(os.path.dirname(packed))
+    shutil.copyfile(os.path.join(farm.nas, 'shared', 'green.png'), packed)
     project = farm.variant('sound.blend', f'item = bpy.data.sounds.load({sound!r})\n'
-                                          'item.use_fake_user = True')
+                                          'item.use_fake_user = True\n'
+                                          f'image = bpy.data.images.load({packed!r})\n'
+                                          'image.pack()\nimage.use_fake_user = True')
     key = farm.origin.run('submit', project, '--name', 'other version', '--wait')['job']['id']
     os.remove(sound)
+    shutil.rmtree(os.path.dirname(packed))
     farm.origin.run('test', key, '--frames', '1-8', '--package', '2', '--test-frames', '1')
     job = farm.wait(key, {'test_completed', 'test_failed'})
     rows = farm.origin.run('workers', key)['workers']

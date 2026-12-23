@@ -513,6 +513,21 @@ def classify_for_nas(rows):
             unpacked.extend(entry(row, path) for path in row['unpacked'])
     return missing, unpacked, to_pack, rewrite, assets, copies
 
+def packed_names():
+    # Names of packed files, unless a file outside the project has the same
+    # name; that one must still be checked.
+    outside = {os.path.basename(path).lower() for path in
+               bpy.utils.blend_paths(absolute=True, packed=False, local=False) if path}
+    found = set()
+    for collection in (bpy.data.images, bpy.data.fonts, getattr(bpy.data, 'volumes', [])):
+        for item in collection:
+            parts = list(getattr(item, 'packed_files', []) or [])
+            if parts or getattr(item, 'packed_file', None):
+                found.update(os.path.basename(resolve(value, item)) for value in
+                             [getattr(item, 'filepath', '')] +
+                             [getattr(part, 'filepath', '') for part in parts] if value)
+    return {name for name in found if name.lower() not in outside}
+
 def prepare_for_nas(rows):
     missing, unpacked, to_pack, rewrite, assets, copies = classify_for_nas(rows)
     report['missing'], report['unpacked'] = missing, unpacked
@@ -536,6 +551,8 @@ def prepare_for_nas(rows):
         # Computers with an earlier release still check the sound files.
         {os.path.basename(resolve(item.filepath, item)) for item in bpy.data.sounds
          if item.filepath and not item.packed_file} |
+        # The same for packed files: those releases look for their old paths.
+        packed_names() |
         # Accepted by the user although other computers cannot read them.
         {os.path.basename(value['path']) for value in missing + unpacked})
     report['nas_copies'] = [{'from': source, 'to': target}
@@ -800,6 +817,37 @@ def undefined_nodes():
              if getattr(node, 'bl_idname', '') == 'NodeUndefined' or node.type == 'UNDEFINED'}
     return sorted(found)
 
+def path_key(path):
+    return os.path.normcase(os.path.normpath(path))
+
+def packed_paths():
+    found = set()
+    for name in ('images', 'fonts', 'sounds', 'volumes', 'libraries'):
+        for item in getattr(bpy.data, name, []):
+            parts = list(getattr(item, 'packed_files', []) or [])
+            if not parts and not getattr(item, 'packed_file', None):
+                continue
+            stored = [getattr(item, 'filepath', '')] + \
+                [getattr(part, 'filepath', '') for part in parts]
+            found.update(path_key(bpy.path.abspath(value, library=getattr(item, 'library', None)))
+                         for value in stored if value)
+    return found
+
+def make_folder(path):
+    # Only below the package folder; never the tree of a library that moved.
+    if not options:
+        os.makedirs(path, exist_ok=True)
+        return
+    levels = []
+    while os.path.normpath(path) != os.path.normpath(output_dir):
+        levels.append(path)
+        path = os.path.dirname(path)
+    for level in reversed(levels):
+        try:
+            os.mkdir(level)
+        except FileExistsError:
+            pass
+
 def check_other_version(version):
     # Another Blender version is welcome when it really can render the project.
     print(f'RenderMesh: Blender {version} renders a project of Blender {options["version"]}')
@@ -825,7 +873,11 @@ def check_nas_project():
     # Audio is not part of an image, so a missing sound file does not matter.
     accepted |= {os.path.basename(item.filepath.replace('\\', '/')).lower()
                  for item in bpy.data.sounds if item.filepath}
-    paths = bpy.utils.blend_paths(absolute=True, packed=True, local=False)
+    # The data of a packed file is inside the project. Its old path belongs to
+    # the computer of the artist and does not have to exist here.
+    packed = packed_paths()
+    paths = [path for path in bpy.utils.blend_paths(absolute=True, packed=False, local=False)
+             if path_key(path) not in packed]
     for attempt in range(4):
         unreadable = [path for path in paths if path and not is_runtime_resource(path) and
                       os.path.basename(path).lower() not in accepted and
@@ -938,7 +990,7 @@ active_frame = None
 try:
     if options:
         require_library()
-        os.makedirs(primary_dir, exist_ok=True)
+        make_folder(primary_dir)
         check_nas_project()
     if scene.render.engine == 'CYCLES' and getattr(scene.cycles, 'device', 'CPU') == 'GPU':
         print('RenderMesh Cycles GPU: ' + ', '.join(enable_cycles_gpu()))
@@ -966,7 +1018,7 @@ try:
         changed = sorted(path for path, state in after.items() if before.get(path) != state)
         frame_artifacts = []
         capture_dir = os.path.join(output_dir, 'captured', str(int(frame)))
-        os.makedirs(capture_dir, exist_ok=True)
+        make_folder(capture_dir)
         for artifact_index, path in enumerate(changed):
             if os.path.commonpath([os.path.abspath(path), os.path.abspath(primary_dir)]) == \
                     os.path.abspath(primary_dir):

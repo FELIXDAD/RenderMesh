@@ -10,6 +10,8 @@ param(
     [Parameter(Mandatory)][string]$LocalFolder,
     # A second Blender version; without it, "nas-versions" is not run.
     [string]$OtherBlender = '',
+    # Also run the checks that open windows. Not on a computer somebody uses.
+    [switch]$Desktop,
     [string[]]$Only = @()
 )
 
@@ -52,7 +54,7 @@ if ($OtherBlender) {
     $background['nas-versions'] = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'versions', $OtherBlender))
     $background['nas-versions-2'] = @($Python, @($nas, $dev, $OtherBlender, $NasFolder, $LocalFolder, 'versions', $Blender))
 }
-$desktop = [ordered]@{
+$windows = [ordered]@{
     'single-instance' = @($shell, ((& $script 'test-single-instance.ps1') + @('-ExePath', $exe)))
     'ui-regression' = @($shell, ((& $script 'verify-ui.ps1') + @('-SkipBuild', '-Executable', $dev)))
     'nas-setup-ui' = @($shell, ((& $script 'test-nas-setup-ui.ps1') + @(
@@ -96,7 +98,8 @@ $selected = { param($name) -not $Only -or $Only -contains $name }
 $running = @($background.Keys | Where-Object { & $selected $_ } |
     ForEach-Object { Start-Check $_ $background[$_] })
 foreach ($check in $running) { Complete-Check $check }
-foreach ($name in @($desktop.Keys | Where-Object { & $selected $_ })) {
-    Complete-Check (Start-Check $name $desktop[$name])
+if (-not $Desktop) { $windows = [ordered]@{} }
+foreach ($name in @($windows.Keys | Where-Object { & $selected $_ })) {
+    Complete-Check (Start-Check $name $windows[$name])
 }
 $summary | Set-Content -LiteralPath (Join-Path $results 'summary.txt') -Encoding UTF8

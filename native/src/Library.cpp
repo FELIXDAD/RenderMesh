@@ -452,6 +452,12 @@ bool OpenOrCreateLibrary(const fs::path& folder, const std::string& createdBy,
     return true;
 }
 
+bool LibraryMoved(const SharedLibrary& library) {
+    std::string id;
+    const DWORD code = ReadMarker(library.root, id);
+    return IsMissing(code) || (code == ERROR_SUCCESS && id != library.id);
+}
+
 LibraryStatus ProbeLibrary(const SharedLibrary& library) {
     LibraryStatus status;
     std::string id;
