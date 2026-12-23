@@ -29,7 +29,7 @@ namespace rm {
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
-inline constexpr char kRenderMeshAppVersion[] = "0.3.0";
+inline constexpr char kRenderMeshAppVersion[] = "0.3.0-nas.1";
 inline constexpr int kBlenderFrameMin = 0;
 inline constexpr int kBlenderFrameMax = 1048574;
 
@@ -169,6 +169,17 @@ struct Config {
     bool autoStart = false;
     bool silentAutoStart = false;
     fs::path projectStoragePath;
+    // Company NAS mode. "" until the user answers the first-run question,
+    // then "local" or "nas". Settings of earlier releases load as "local".
+    std::string storageMode;
+    fs::path sharedLibraryPath;    // network form, valid on this computer
+    std::string sharedLibraryId;   // identity stored in the library folder
+    fs::path sharedLibraryChosen;  // the folder as the user selected it
+    fs::path defaultOutputPath;    // parent of job outputs; empty: <library>/outputs
+
+    bool UsesLibrary() const {
+        return storageMode == "nas" && !sharedLibraryId.empty() && !sharedLibraryPath.empty();
+    }
 };
 
 class ConfigStore {
@@ -227,6 +238,22 @@ using FrameCompletedCallback =
 using FrameLogCallback =
     std::function<void(int, const fs::path&, bool)>;
 
+// Company NAS mode: where a project is prepared and which files it needs.
+struct LibraryPreparation {
+    bool enabled = false;
+    fs::path root;       // library folder
+    fs::path shareRoot;  // share that contains the library
+    std::string jobId;   // ID that the new job will have
+    fs::path work;       // preflight folder in the library; becomes the job folder
+    // Results: network files used in place, and files of this computer that
+    // are copied into the job folder (source, relative destination).
+    std::vector<fs::path> assets;
+    // Files with a drive letter that cannot be changed (inside linked files).
+    std::vector<fs::path> fixedAssets;
+    std::vector<std::pair<fs::path, std::string>> copies;
+    std::vector<std::string> unreadable;  // names missing on this computer too
+};
+
 // Result of RenderAdapter::Prepare: everything the farm needs to know about a
 // project before a job is created.
 struct PreflightReport {
@@ -257,6 +284,7 @@ struct PreflightReport {
     // (preparedCopy) or the unchanged source project.
     fs::path preparedProject;
     bool preparedCopy = false;
+    LibraryPreparation library;
     std::wstring summary;
 };
 
@@ -401,6 +429,13 @@ struct RenderJob {
     std::chrono::system_clock::time_point finishedAt{};
     std::chrono::system_clock::time_point artifactsPurgedAt{};
     int priority = 0;
+    // Company NAS mode: the project is opened from the shared library and is
+    // never copied to a computer. `projectHash` is the SHA-256 of its manifest.
+    std::string libraryId;
+    fs::path libraryRoot;
+    fs::path outputDirectory;  // final folder of this job's images
+
+    bool Library() const { return !libraryId.empty(); }
 };
 
 // Reads the job payloads of a RenderMesh 0.2.x jobs.db (SQLite) for the
@@ -480,6 +515,10 @@ struct Peer {
     std::chrono::steady_clock::time_point manualValidatedAt{};
     double idleSeconds = 0;
     std::chrono::steady_clock::time_point lastSeen;
+    // Shared NAS library this computer is connected to. Set only from a signed
+    // capability statement, so releases without library support never match.
+    std::string libraryId;
+    bool libraryReady = false;
 };
 
 struct WorkItem {
@@ -515,7 +554,19 @@ struct WorkItem {
     std::string originName;
     std::string originAddress;
     int originPort = 8391;
+    // Company NAS mode: images go to `artifactDir` in the job folder of the
+    // library; `outputDir` only holds small control files of this computer.
+    std::string libraryId;
+    std::string manifestHash;
+    fs::path artifactDir;
 };
+
+struct SharedLibrary;
+struct LibraryStatus;
+
+// True when the peer can take part in this job: it accepts project copies, or,
+// for a job of the shared NAS library, it is connected to the same library.
+bool PeerAcceptsJob(const RenderJob& job, const Peer& peer);
 
 class NodeApp {
 public:
@@ -554,7 +605,8 @@ public:
         int frameStep,
         size_t packageSize,
         const std::wstring& testFrameExpression,
-        std::wstring& error);
+        std::wstring& error,
+        const fs::path& outputParent = {});
     bool StartFullRender(const std::string& jobId, std::wstring& error);
     bool ExcludeProjectTransfer(
         const std::string& jobId, const std::string& nodeId, std::wstring& error);
@@ -579,6 +631,22 @@ public:
         const std::function<void(int)>& progress,
         std::atomic<bool>* cancel,
         std::wstring& result);
+
+    // Company NAS mode. ConfigureLibrary opens or creates the library in
+    // `folder` and switches this computer to it; it can wait for the network.
+    bool ConfigureLibrary(const fs::path& folder, std::wstring& result);
+    bool UseLocalStorage(std::wstring& error);
+    // Parent folder of new job outputs; empty restores <library>/outputs.
+    bool SetDefaultOutput(const fs::path& folder, std::wstring& error);
+    LibraryStatus LibraryState() const;
+    // Starts a submission to the library. Fails when it is not available, so
+    // that a project never falls back to a local disk without notice.
+    bool BeginLibraryPreparation(LibraryPreparation& preparation, std::wstring& error) const;
+    // Tells that the original project was saved again after the submission; the
+    // job keeps the submitted version. Empty when nothing changed.
+    std::wstring SourceChangeNotice(const std::string& jobId) const;
+    // Folder that will receive the images of a library job.
+    fs::path PlannedOutputDirectory(const RenderJob& job, const fs::path& parent = {}) const;
 
     // In-process transport test seam. Production peers still come from UDP discovery.
     void InjectPeerForTest(Peer peer);

@@ -10,6 +10,7 @@
 #include "Cli.hpp"
 
 #include "Http.hpp"
+#include "Library.hpp"
 #include "Render.hpp"
 
 namespace rm {
@@ -93,6 +94,7 @@ COMMANDS
   resume <job-id>     Render the stopped frames of a job again.
   retry <job-id>      Render the failed frames of a job again.
   delete <job-id>     Stop a job and remove its files from the project storage.
+  storage [<mode>]    Show or change where projects and images are stored.
   serve               Run this computer as a node without the desktop window.
 
 OPTIONS FOR ALL COMMANDS
@@ -109,8 +111,8 @@ EXIT CODES
      Start the desktop application or run "RenderMesh.exe serve".
 
 NOTES
-  The commands status, jobs, job, submit, test, start, stop, resume, retry and
-  delete send the operation to the RenderMesh process on this computer.
+  The commands status, jobs, job, submit, test, start, stop, resume, retry,
+  delete and storage send the operation to the RenderMesh process on this computer.
   With --json, the key "ok" tells if the operation is complete.
   If "ok" is false, the key "error" gives the cause.
   In cmd.exe, use "start /wait RenderMesh.exe <command>" to see the output
@@ -158,13 +160,17 @@ const CommandHelp kCommandHelp[] = {
   other computers in a project bundle.
   After this command, RenderMesh sends the copy to the participating
   computers. Then the job stage changes to "ready".
+  In NAS mode, RenderMesh writes the copy to the shared library. Files that are
+  already on the NAS stay in their folders. The computers read the project from
+  the NAS and do not copy it.
   --name <name>       Use this job name. The default is the project file name.
   --ignore-warnings   Create the job also when files are missing.
                       Make sure that the missing files are not necessary.
   --wait              Wait until the copy is on all participating computers.
 )"},
     {"test", R"(RenderMesh.exe test <job-id> [--frames <first>-<last>] [--step <n>]
-                     [--package <n>] [--test-frames <list>] [--json]
+                     [--package <n>] [--test-frames <list>]
+                     [--output <folder>] [--json]
   Set the frame range of a job and render its test frames.
   Use this command when the job stage is "ready".
   --frames <first>-<last>  Render only these frames.
@@ -175,6 +181,8 @@ const CommandHelp kCommandHelp[] = {
                            Use a value from 1 to 20. The default is 5.
   --test-frames <list>     Render these frames first, for example "1,50,100"
                            or "1-3". The default is the first frame.
+  --output <folder>        NAS mode only. Write the images below this folder.
+                           RenderMesh makes a folder for the job in it.
 )"},
     {"start", R"(RenderMesh.exe start <job-id> [--json]
   Render all frames of a job.
@@ -194,6 +202,21 @@ const CommandHelp kCommandHelp[] = {
   Stop a job and remove its files from the project storage.
   This command does not remove the source project or the rendered images in
   the output folders of the project.
+)"},
+    {"storage", R"(RenderMesh.exe storage [--json]
+RenderMesh.exe storage nas <folder> [--json]
+RenderMesh.exe storage output [<folder>] [--json]
+RenderMesh.exe storage local [--json]
+  Show or change where this computer stores projects and images.
+  storage               Show the current mode and the status of the NAS library.
+  storage nas <folder>  Use a folder on a NAS as the shared library. All
+                        computers must use the same folder. The folder can have
+                        a drive letter or the form \\server\share\folder.
+                        If the folder contains other files, RenderMesh uses its
+                        subfolder "RenderMesh".
+  storage output <folder>  Write the images of new jobs below this NAS folder.
+                        Without a folder, use "outputs" in the shared library.
+  storage local         Copy projects to the computers, without a NAS.
 )"},
     {"serve", R"(RenderMesh.exe serve [--port <port>] [--data-dir <folder>]
   Run this computer as a node without the desktop window.
@@ -232,7 +255,8 @@ struct Arguments {
 };
 
 const std::set<std::string> kValueOptions = {
-    "--data-dir", "--name", "--frames", "--step", "--package", "--test-frames", "--port"};
+    "--data-dir", "--name", "--frames", "--step", "--package", "--test-frames", "--port",
+    "--output"};
 const std::set<std::string> kFlagOptions = {"--json", "--ignore-warnings", "--wait"};
 
 Arguments Parse(int count, LPWSTR* values) {
@@ -388,6 +412,8 @@ std::string JobText(const json& job, bool frames) {
             std::to_string(job.value("frames_completed", 0)) + " of " +
             std::to_string(job.value("frames_total", 0)) + " complete, " +
             std::to_string(job.value("frames_failed", 0)) + " failed\n" +
+        (job.value("output_directory", "").empty() ? std::string{}
+            : "Output:     " + job.value("output_directory", "") + "\n") +
         "Created:    " + FormatTime(job.value("created_at", int64_t{0})) + "\n";
     for (const auto& transfer : job.value("transfers", json::array()))
         text += "Copy to:    " + transfer.value("node_name", "") + "  " +
@@ -411,6 +437,19 @@ std::string JobText(const json& job, bool frames) {
     return text;
 }
 
+std::string StorageText(const json& values) {
+    if (values.value("storage_mode", "local") != "nas") return "Mode:       local\n";
+    const json library = values.value("library", json::object());
+    const std::string message = library.value("message", "");
+    return "Mode:       NAS library\n"
+           "Library:    " + library.value("path", "") + "\n" +
+        "State:      " + library.value("state", "") +
+            (message.empty() ? "" : " - " + message) + "\n" +
+        "Free space: " + std::to_string(library.value("free_bytes", uint64_t{0}) >> 30) +
+            " GiB\n" +
+        "Images:     " + library.value("default_output", "") + "\n";
+}
+
 // ------------------------------------------------------------------ commands
 
 int Inspect(const Arguments& arguments, Reporter& reporter, const fs::path& project) {
@@ -422,9 +461,17 @@ int Inspect(const Arguments& arguments, Reporter& reporter, const fs::path& proj
         ? ConfigStore(arguments.dataDir).Load() : Config{};
     const fs::path work = fs::temp_directory_path() /
         Utf8ToWide("RenderMesh-inspect-" + NewRandomHex(6));
+    LibraryPreparation library;
+    if (config.UsesLibrary()) {
+        const SharedLibrary shared =
+            LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+        library = {.enabled = true, .root = shared.root, .shareRoot = shared.shareRoot,
+                   .jobId = "inspect", .work = work, .assets = {}, .fixedAssets = {},
+                   .copies = {}, .unreadable = {}};
+    }
     PreflightReport report = adapter->Prepare(
         config, arguments.dataDir, project, work, arguments.flags.contains("--ignore-warnings"),
-        nullptr, true);
+        nullptr, true, library.enabled ? &library : nullptr);
     std::error_code ignored;
     fs::remove_all(work, ignored);
     json value = PreflightReportToJson(report);
@@ -450,13 +497,29 @@ int Submit(const Arguments& arguments, Reporter& reporter, LocalNode& node,
     // the node can move it into the job folder without copying the data again.
     const fs::path storage = Utf8ToWide(status["node"].value("project_storage", ""));
     const fs::path work = storage / L"preflight" / Utf8ToWide("cli-" + NewRandomHex(6));
+    LibraryPreparation library;
+    if (status["node"].value("storage_mode", "local") == "nas") {
+        json prepared;
+        if (!node.Call("POST", "/v5/local/preparation", json::object(), prepared, error, code))
+            return reporter.Failure(kExitNotRunning, error);
+        if (!prepared.value("ok", false))
+            return reporter.Failure(kExitFailed,
+                                    prepared.value("error", "The NAS library is not available."));
+        library.enabled = true;
+        library.jobId = prepared.value("job_id", "");
+        library.root = Utf8ToWide(prepared.value("root", ""));
+        library.shareRoot = Utf8ToWide(prepared.value("share", ""));
+        library.work = Utf8ToWide(prepared.value("work", ""));
+    }
     if (!arguments.json) output.Out("Reading the project...\n");
     PreflightReport report = adapter->Prepare(
         node.Settings(), arguments.dataDir, project, work,
-        arguments.flags.contains("--ignore-warnings"), nullptr);
+        arguments.flags.contains("--ignore-warnings"), nullptr, false,
+        library.enabled ? &library : nullptr);
     std::error_code ignored;
     if (!report.passed) {
         fs::remove_all(work, ignored);
+        if (library.enabled) RemoveTree(library.work);
         return reporter.Failure(kExitFailed, WideToUtf8(report.summary),
                                 {{"report", PreflightReportToJson(report)}});
     }
@@ -467,6 +530,8 @@ int Submit(const Arguments& arguments, Reporter& reporter, LocalNode& node,
         "POST", "/v5/local/jobs", {{"name", name}, {"report", PreflightReportToJson(report)}},
         reply, error, code, 3600);
     fs::remove_all(work, ignored);
+    // Gone already when the job was created; the folder became the job.
+    if (library.enabled && called) RemoveTree(library.work);
     if (!called) return reporter.Failure(kExitNotRunning, error);
     if (!reply.value("ok", false))
         return reporter.Failure(kExitFailed, reply.value("error", "The job was not created."));
@@ -490,6 +555,33 @@ int Submit(const Arguments& arguments, Reporter& reporter, LocalNode& node,
     return reporter.Success({{"job", job}, {"report", PreflightReportToJson(report)}},
                             WideToUtf8(report.summary) + "\nJob " + id + " created. Stage: " +
                                 job.value("stage", "") + "\n");
+}
+
+int Storage(const Arguments& arguments, Reporter& reporter, LocalNode& node) {
+    const auto& words = arguments.positional;
+    const std::string mode = words.empty() ? "" : WideToUtf8(words.front());
+    const bool valid = words.empty() || (mode == "local" && words.size() == 1) ||
+        (mode == "nas" && words.size() == 2) || (mode == "output" && words.size() <= 2);
+    if (!valid)
+        return reporter.Failure(kExitUsage, "The arguments are not correct. Run "
+                                "\"RenderMesh.exe help storage\".");
+    json reply;
+    std::string error;
+    int code = 0;
+    const bool called = words.empty()
+        ? node.Call("GET", "/v5/local/status", {}, reply, error, code)
+        : node.Call("POST", "/v5/local/storage",
+                    {{"mode", mode},
+                     {"folder", words.size() < 2 ? std::string{}
+                          : WideToUtf8(fs::absolute(words[1]).wstring())}},
+                    reply, error, code, 300);
+    if (!called) return reporter.Failure(kExitNotRunning, error);
+    if (!reply.value("ok", false))
+        return reporter.Failure(kExitFailed, reply.value("error", "The operation failed."));
+    const json& values = words.empty() ? reply["node"] : reply;
+    const json result = {{"storage_mode", values.value("storage_mode", "local")},
+                         {"library", values.value("library", json::object())}};
+    return reporter.Success(result, StorageText(result));
 }
 
 int JobAction(const Arguments& arguments, Reporter& reporter, LocalNode& node,
@@ -519,6 +611,8 @@ int JobAction(const Arguments& arguments, Reporter& reporter, LocalNode& node,
         }
         if (const auto tests = arguments.Option("--test-frames"); !tests.empty())
             body["test_frames"] = WideToUtf8(tests);
+        if (const auto folder = arguments.Option("--output"); !folder.empty())
+            body["output"] = WideToUtf8(fs::absolute(folder).wstring());
     }
     json reply;
     std::string error;
@@ -528,8 +622,10 @@ int JobAction(const Arguments& arguments, Reporter& reporter, LocalNode& node,
     if (!reply.value("ok", false))
         return reporter.Failure(kExitFailed, reply.value("error", "The operation failed."));
     reply.erase("ok");
+    if (reply.value("notice", "").empty()) reply.erase("notice");
     if (action == "delete") return reporter.Success(reply, "Job " + id + " deleted.\n");
-    return reporter.Success(reply, JobText(reply["job"], false));
+    return reporter.Success(reply, JobText(reply["job"], false) +
+        (reply.contains("notice") ? reply["notice"].get<std::string>() + "\n" : std::string{}));
 }
 
 }  // namespace
@@ -565,13 +661,13 @@ int RunCommandLine(int count, LPWSTR* values) {
                                 std::string("RenderMesh ") + kRenderMeshAppVersion + "\n");
     static const std::set<std::string> known = {
         "status", "jobs", "job", "inspect", "submit", "test", "start", "stop",
-        "resume", "retry", "delete"};
+        "resume", "retry", "delete", "storage"};
     if (!known.contains(command))
         return reporter.Failure(kExitUsage, "There is no command \"" + command +
                                 "\". Run \"RenderMesh.exe help\".");
 
     const bool needsTarget = command != "status" && command != "jobs";
-    if (needsTarget && arguments.positional.size() != 1)
+    if (command != "storage" && needsTarget && arguments.positional.size() != 1)
         return reporter.Failure(kExitUsage, "The command \"" + command +
                                 "\" needs one argument. Run \"RenderMesh.exe help " + command +
                                 "\".");
@@ -587,6 +683,7 @@ int RunCommandLine(int count, LPWSTR* values) {
         return reporter.Failure(kExitNotRunning, "RenderMesh has no data in " +
                                 WideToUtf8(arguments.dataDir.wstring()) +
                                 ". Start RenderMesh one time on this computer.");
+    if (command == "storage") return Storage(arguments, reporter, node);
     if (command == "submit")
         return Submit(arguments, reporter, node, fs::absolute(arguments.positional.front()),
                       output);
@@ -608,7 +705,7 @@ int RunCommandLine(int count, LPWSTR* values) {
                 std::to_string(self.value("idle_after_seconds", 0)) + " s\n" +
             "Renderer:   " + (self.value("renderer_ready", false)
                 ? self.value("renderer_path", "") : std::string("not found")) + "\n" +
-            "Storage:    " + self.value("project_storage", "") + "\n";
+            "Storage:    " + self.value("project_storage", "") + "\n" + StorageText(self);
         for (const auto& peer : reply["peers"])
             text += "Peer:       " + peer.value("name", "") + "  " + peer.value("address", "") +
                 "  " + peer.value("app_version", "") + "  " +

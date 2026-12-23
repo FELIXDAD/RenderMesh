@@ -2,6 +2,7 @@
 // initialisation, single-pass project preparation, worker compatibility
 // probes, packaged frame rendering and preview conversion.
 
+#include "Library.hpp"
 #include "Render.hpp"
 
 #include <cwctype>
@@ -119,6 +120,41 @@ bool EnsureBlenderReady(
     return true;
 }
 
+// Tells files of the Blender installation from files of the project.
+const char* kRuntimeResourcePython = R"PY(
+def path_key(path, item=None):
+    return os.path.normcase(os.path.normpath(resolve(path, item)))
+
+def inside(key, root):
+    try:
+        return os.path.commonpath([key, root]) == root
+    except ValueError:
+        return False
+
+runtime_roots = []
+for resource_kind in ('SYSTEM', 'LOCAL'):
+    try:
+        value = bpy.utils.resource_path(resource_kind)
+        if value:
+            runtime_roots.append(path_key(value))
+    except Exception:
+        pass
+
+def is_runtime_resource(path):
+    key = path_key(path)
+    if any(inside(key, root) for root in runtime_roots):
+        return True
+    # A .blend can remember the absolute install path of Blender's Essentials
+    # asset library. Another worker with the same major.minor version may have
+    # Blender installed elsewhere, so accept it only when the same path suffix
+    # exists in this runtime's own datafiles/assets tree.
+    marker = os.sep + 'datafiles' + os.sep + 'assets' + os.sep
+    index = key.lower().find(marker.lower())
+    return index >= 0 and any(
+        os.path.isfile(os.path.join(root, 'datafiles', 'assets', key[index + len(marker):]))
+        for root in runtime_roots)
+)PY";
+
 const char* kCompositorMetadataPython = R"PY(def compositor_tree(scene):
     return (getattr(scene, 'compositing_node_group', None) or
             getattr(scene, 'node_tree', None))
@@ -194,6 +230,8 @@ args = sys.argv[sys.argv.index('--') + 1:]
 report_path, prepared_path = args[0], args[1]
 ignore_warnings = len(args) > 2 and args[2] == '1'
 inspect_only = len(args) > 3 and args[3] == '1'
+# Company NAS mode: {'share': root of the library share, 'drives': {'Z:': UNC}}.
+nas = json.loads(args[4]) if len(args) > 4 and args[4] else None
 warnings = []
 )PY") + kCompositorMetadataPython + R"PY(
 
@@ -204,39 +242,7 @@ has_tex = os.path.isdir(tex_root)
 def resolve(path, item=None):
     library = getattr(item, 'library', None) if item is not None else None
     return bpy.path.abspath(path, library=library) if library else bpy.path.abspath(path)
-
-def path_key(path, item=None):
-    return os.path.normcase(os.path.normpath(resolve(path, item)))
-
-def inside(key, root):
-    try:
-        return os.path.commonpath([key, root]) == root
-    except ValueError:
-        return False
-
-runtime_roots = []
-for resource_kind in ('SYSTEM', 'LOCAL'):
-    try:
-        value = bpy.utils.resource_path(resource_kind)
-        if value:
-            runtime_roots.append(path_key(value))
-    except Exception:
-        pass
-
-def is_runtime_resource(path):
-    key = path_key(path)
-    if any(inside(key, root) for root in runtime_roots):
-        return True
-    # A .blend can remember the absolute install path of Blender's Essentials
-    # asset library. Another worker with the same major.minor version may have
-    # Blender installed elsewhere, so accept it only when the same path suffix
-    # exists in this runtime's own datafiles/assets tree.
-    marker = os.sep + 'datafiles' + os.sep + 'assets' + os.sep
-    index = key.lower().find(marker.lower())
-    return index >= 0 and any(
-        os.path.isfile(os.path.join(root, 'datafiles', 'assets', key[index + len(marker):]))
-        for root in runtime_roots)
-
+)PY" + kRuntimeResourcePython + R"PY(
 def expected_paths(path, item=None):
     path = resolve(path, item)
     if '<UDIM>' in path:
@@ -389,6 +395,159 @@ def pack(rows):
     except Exception as exc:
         warnings.append(f'pack: {exc}')
 
+# ---- company NAS mode ------------------------------------------------------
+# The copy of the .blend moves into the library, but files that are already on
+# the network stay where they are. References become relative when they are on
+# the share of the library, because a relative path works with every drive
+# letter and server name. Files on a disk of this computer are listed in
+# `copies`; the caller copies them next to the .blend.
+
+def network_path(path):
+    path = os.path.normpath(path)
+    remote = nas['drives'].get(path[:2].upper())
+    return os.path.normpath(remote + path[2:]) if remote else path
+
+def on_library_share(path):
+    # commonpath() rejects a bare \\\\server\\share, so compare the text.
+    share = os.path.normcase(os.path.normpath(nas['share'])).rstrip(os.sep)
+    key = os.path.normcase(path)
+    return key == share or key.startswith(share + os.sep)
+
+def on_network(path):
+    path = network_path(path)
+    return path.startswith('\\\\') or on_library_share(path)
+
+def sequence_files(row):
+    # All files of an image sequence or of a volume/cache sequence.
+    item, path = row['item'], row['path']
+    files = list(row['unpacked'])
+    if getattr(item, 'is_sequence', False) or getattr(item, 'source', '') == 'SEQUENCE':
+        name = os.path.basename(path)
+        digits = re.findall(r'\d+', name)
+        if digits:
+            start = name.rfind(digits[-1])
+            pattern = re.compile('^' + re.escape(name[:start]) + r'\d+' +
+                                 re.escape(name[start + len(digits[-1]):]) + '$', re.IGNORECASE)
+            directory = os.path.dirname(path)
+            files += [os.path.join(directory, value) for value in os.listdir(directory)
+                      if pattern.match(value)]
+    return sorted({os.path.normpath(value) for value in files})
+
+def reference_for(path, base):
+    # Text to store in the .blend for a network file, seen from folder `base`.
+    path = network_path(path)
+    if on_library_share(path) and on_library_share(os.path.normpath(base)):
+        return '//' + os.path.relpath(path, base).replace(os.sep, '/')
+    return path
+
+def disk_cache_files():
+    # Physics disk caches are found by the name of the .blend, not by a path.
+    used = False
+    for item in bpy.data.objects:
+        caches = [getattr(value, 'point_cache', None) for value in item.modifiers]
+        caches += [value.point_cache for value in item.particle_systems]
+        used = used or any(cache is not None and getattr(cache, 'use_disk_cache', False)
+                           for cache in caches)
+    for value in bpy.data.scenes:
+        world = getattr(value, 'rigidbody_world', None)
+        cache = getattr(world, 'point_cache', None) if world else None
+        used = used or bool(cache is not None and getattr(cache, 'use_disk_cache', False))
+    folder = 'blendcache_' + os.path.splitext(os.path.basename(bpy.data.filepath))[0]
+    root = os.path.join(source_dir, folder)
+    if not used or not os.path.isdir(root):
+        return []
+    return [(os.path.join(root, name), folder + '/' + name) for name in os.listdir(root)
+            if os.path.isfile(os.path.join(root, name))]
+
+def classify_for_nas(rows):
+    missing, unpacked, to_pack, rewrite, assets, copies = [], [], [], [], [], []
+    remap = on_network(bpy.data.filepath)
+    target_dir = os.path.dirname(prepared_path)
+    for index, row in enumerate(rows):
+        missing.extend(entry(row, path) for path in row['missing'])
+        if not row['unpacked']:
+            continue
+        relative = row['stored'].startswith('//')
+        if on_network(row['path']):
+            if not relative and editable(row):
+                # Blender rebases relative paths itself when it saves the copy.
+                rewrite.append((row, reference_for(row['path'], source_dir if remap
+                                                   else target_dir)))
+            elif not relative and network_path(row['path']) != os.path.normpath(row['path']):
+                # A drive letter inside a linked file cannot be changed here. The
+                # other computers check that they have the same drive letter.
+                report['nas_fixed'].extend(os.path.normpath(path) for path in row['unpacked'])
+                continue
+            assets.extend(network_path(path) for path in row['unpacked'])
+        elif row['in_tex']:
+            # The whole tex folder of a local project is copied by the caller.
+            if not relative and editable(row):
+                rewrite.append((row, '//' + os.path.relpath(row['path'], source_dir)
+                                .replace(os.sep, '/')))
+        elif row['kind'] == 'library' and packable(row):
+            to_pack.append(row)
+        elif editable(row):
+            folder = f'assets/{index:04d}'
+            copies.extend((path, folder + '/' + os.path.basename(path))
+                          for path in sequence_files(row))
+            relative_name = folder + '/' + os.path.basename(row['path'])
+            value = '//' + relative_name
+            if remap:
+                value = reference_for(os.path.join(target_dir, relative_name), source_dir)
+                if not value.startswith('//'):
+                    # Project and library are on different shares.
+                    value = os.path.normpath(os.path.join(nas['final'], relative_name))
+            rewrite.append((row, value))
+        else:
+            unpacked.extend(entry(row, path) for path in row['unpacked'])
+    return missing, unpacked, to_pack, rewrite, assets, copies
+
+def prepare_for_nas(rows):
+    missing, unpacked, to_pack, rewrite, assets, copies = classify_for_nas(rows)
+    report['missing'], report['unpacked'] = missing, unpacked
+    report['pack_required'], report['rewrite_required'] = len(to_pack) + len(copies), \
+        len(rewrite)
+    blocked = bool(missing or unpacked) and not ignore_warnings
+    report['validation_skipped_by_user'] = ignore_warnings and bool(missing or unpacked)
+    if blocked:
+        return
+    if not ignore_warnings:
+        nodes = undefined_nodes()
+        if nodes:
+            raise RuntimeError('Undefined nodes, likely missing add-on: ' +
+                               ', '.join(nodes[:12]))
+    report['nas_assets'] = sorted(set(assets))
+    # Names that are not readable here either; render nodes accept the same.
+    report['nas_unreadable'] = sorted({
+        os.path.basename(path) for path in
+        bpy.utils.blend_paths(absolute=True, packed=True, local=False)
+        if path and not is_runtime_resource(path) and not file_is_readable(path)} |
+        # Accepted by the user although other computers cannot read them.
+        {os.path.basename(value['path']) for value in missing + unpacked})
+    report['nas_copies'] = [{'from': source, 'to': target}
+                            for source, target in copies + disk_cache_files()]
+    if inspect_only:
+        report['pass'] = True
+        return
+    if to_pack:
+        bpy.ops.file.pack_libraries()
+        report['packed'] = len(to_pack)
+    remap = on_network(bpy.data.filepath)
+    # Saving is needed whenever a reference would not resolve from the library.
+    if to_pack or rewrite or any(row['unpacked'] for row in rows):
+        for row, value in rewrite:
+            row['item'].filepath = value
+        bpy.ops.wm.save_as_mainfile(filepath=prepared_path, copy=True, relative_remap=remap)
+        report['prepared'] = os.path.isfile(prepared_path)
+        report['pass'] = report['prepared']
+    else:
+        report['pass'] = True
+
+def file_is_readable(path):
+    if '<UDIM>' in path:
+        return bool(glob.glob(glob.escape(path).replace('<UDIM>', '*')))
+    return os.path.exists(path)
+
 def undefined_nodes():
     trees = list(bpy.data.node_groups)
     for collection in (bpy.data.materials, bpy.data.worlds, bpy.data.lights):
@@ -425,10 +584,10 @@ report = {
     'compositor_outputs': discover_compositor_outputs(scene),
     'missing': [], 'unpacked': [], 'packed': 0, 'bundled': 0, 'warnings': warnings,
     'asset_warnings_ignored': ignore_warnings, 'validation_skipped_by_user': False,
-    'validation_error': '',
+    'validation_error': '', 'nas_assets': [], 'nas_fixed': [], 'nas_copies': [],
+    'nas_unreadable': [],
 }
-try:
-    rows = gather()
+def prepare_locally(rows):
     missing, unpacked, to_pack, rewrite = classify(rows)
     report['bundled'] = sum(1 for row in rows if row['in_tex'] and row['unpacked'])
     blocked = bool(missing or unpacked) and not ignore_warnings
@@ -469,6 +628,9 @@ try:
             report['prepared'] = os.path.isfile(prepared_path)
         report['validation_skipped_by_user'] = ignore_warnings and bool(missing or unpacked)
         report['pass'] = report['prepared'] or not (to_pack or rewrite)
+
+try:
+    (prepare_for_nas if nas else prepare_locally)(gather())
 except Exception:
     report['validation_error'] = traceback.format_exc()
     warnings.append(report['validation_error'])
@@ -566,9 +728,17 @@ os.makedirs(os.path.dirname(destination), exist_ok=True)
 image.save_render(destination, scene=scene)
 )PY";
 
-const char* kBatchRenderScript = R"PY(import bpy, ctypes, json, os, re, shutil, sys, time, traceback
+const std::string kBatchRenderScript = std::string(
+R"PY(import bpy, ctypes, glob, json, os, re, shutil, sys, time, traceback
 args = sys.argv[sys.argv.index('--') + 1:]
 output_dir, manifest_path, stop_path, frames_json, targets_json, phase_mutex_name = args[:6]
+# Company NAS mode: images go to the library; script, manifest and log stay in
+# the control folder of this computer.
+options = {}
+if len(args) > 6:
+    with open(args[6], 'r', encoding='utf-8') as handle:
+        options = json.load(handle)
+    output_dir = options['artifact_dir']
 frames = json.loads(frames_json)
 targets = json.loads(targets_json)
 scene = bpy.context.scene
@@ -592,6 +762,31 @@ kernel32.CloseHandle.restype = ctypes.c_int
 phase_mutex = kernel32.CreateMutexW(None, False, phase_mutex_name)
 if not phase_mutex:
     raise OSError(ctypes.get_last_error(), 'Unable to open RenderMesh frame phase mutex')
+
+def resolve(path, item=None):
+    return bpy.path.abspath(path)
+)PY") + kRuntimeResourcePython + R"PY(
+def file_is_readable(path):
+    if '<UDIM>' in path:
+        return bool(glob.glob(glob.escape(path).replace('<UDIM>', '*')))
+    return os.path.exists(path)
+
+def check_nas_project():
+    version = f'{bpy.app.version[0]}.{bpy.app.version[1]}'
+    if version != options['version']:
+        raise RuntimeError(f'RENDERMESH_VERSION {options["version"]} {version}')
+    # Blender renders missing files as pink surfaces without an error. Every
+    # file must be readable on this computer, except those the user accepted.
+    accepted = {name.lower() for name in options['known_missing']}
+    paths = bpy.utils.blend_paths(absolute=True, packed=True, local=False)
+    for attempt in range(4):
+        unreadable = [path for path in paths if path and not is_runtime_resource(path) and
+                      os.path.basename(path).lower() not in accepted and
+                      not file_is_readable(path)]
+        if not unreadable:
+            return
+        time.sleep(1 + attempt)
+    raise RuntimeError('RENDERMESH_UNREADABLE ' + '\n'.join(unreadable[:5]))
 
 def enable_cycles_gpu():
     preferences = bpy.context.preferences.addons['cycles'].preferences
@@ -661,6 +856,16 @@ for index, target in enumerate(targets):
         node.file_name = configured_name
     resolved_nodes.append((node, target, exact_locator))
 
+def move_file(source, target):
+    for attempt in range(10):
+        try:
+            os.replace(source, target)
+            return
+        except OSError:
+            if attempt == 9:
+                raise
+            time.sleep(0.3)
+
 def file_state(root):
     result = {}
     if not os.path.isdir(root):
@@ -682,7 +887,10 @@ def persist():
                    'started_at': started_at, 'ended_at': ended_at, 'error': error}, handle,
                    ensure_ascii=False, indent=2)
     os.replace(temporary, manifest_path)
+active_frame = None
 try:
+    if options:
+        check_nas_project()
     if scene.render.engine == 'CYCLES' and getattr(scene.cycles, 'device', 'CPU') == 'GPU':
         print('RenderMesh Cycles GPU: ' + ', '.join(enable_cycles_gpu()))
     for index, frame in enumerate(frames):
@@ -721,7 +929,11 @@ try:
                 logical = 'compositor/' + relative
             extension = os.path.splitext(path)[1]
             captured = os.path.join(capture_dir, f'{artifact_index:04d}{extension}')
-            shutil.copy2(path, captured)
+            if options:
+                # Same folder tree on the NAS: rename instead of a second write.
+                move_file(path, captured)
+            else:
+                shutil.copy2(path, captured)
             frame_artifacts.append({
                 'logical': logical,
                 'source': os.path.relpath(captured, output_dir).replace(os.sep, '/'),
@@ -914,10 +1126,12 @@ public:
     PreflightReport Prepare(const Config& config, const fs::path& dataDir,
                             const fs::path& source, const fs::path& workDir,
                             bool ignoreAssetWarnings, std::atomic<bool>* cancel,
-                            bool inspectOnly) const override {
+                            bool inspectOnly,
+                            const LibraryPreparation* library) const override {
         PreflightReport report;
         report.sourceProject = source;
         report.software = std::string(Id());
+        if (library) report.library = *library;
         if (_wcsicmp(source.extension().c_str(), L".blend") != 0 ||
             !fs::is_regular_file(source)) {
             report.summary = L"只能提交存在的 .blend 工程文件。";
@@ -933,8 +1147,21 @@ public:
         fs::create_directories(workDir, ignored);
         const fs::path script = workDir / L"prepare.py";
         const fs::path reportPath = workDir / L"prepare.json";
-        const fs::path prepared = workDir / L"prepared.blend";
+        // In the library the copy keeps its name: {blend_name} and physics
+        // disk caches depend on it.
+        const fs::path prepared = library ? library->work / source.filename()
+                                          : workDir / L"prepared.blend";
         const fs::path log = workDir / L"prepare.log";
+        // Mapped drive letters become \\server\share, so that Blender can store
+        // paths relative to the library.
+        const fs::path opened = library ? ToNetworkPath(source).value_or(source) : source;
+        std::string nasOptions;
+        if (library)
+            nasOptions = json{
+                {"share", WideToUtf8(library->shareRoot.wstring())},
+                {"final", WideToUtf8((library->root / L"jobs" /
+                                      Utf8ToWide(library->jobId)).wstring())},
+                {"drives", MappedNetworkDrives()}}.dump();
         if (!WriteFileText(script, kPrepareScript)) {
             report.summary = L"无法写入工程检查脚本：" + script.wstring();
             return report;
@@ -943,9 +1170,10 @@ public:
         // copy only when one is needed. -noaudio skips audio device start-up.
         const ProcessResult process = RunProcess(
             blender,
-            {L"--background", L"--disable-autoexec", L"-noaudio", source.wstring(),
+            {L"--background", L"--disable-autoexec", L"-noaudio", opened.wstring(),
              L"--python", script.wstring(), L"--", reportPath.wstring(), prepared.wstring(),
-             ignoreAssetWarnings ? L"1" : L"0", inspectOnly ? L"1" : L"0"},
+             ignoreAssetWarnings ? L"1" : L"0", inspectOnly ? L"1" : L"0",
+             Utf8ToWide(nasOptions)},
             log, cancel);
         if (cancel && cancel->load()) {
             report.summary = L"工程读取已取消。";
@@ -1146,6 +1374,18 @@ private:
                                 item.value("path", "")});
             return rows;
         };
+        if (report.library.enabled) {
+            for (const auto& path : data.value("nas_assets", std::vector<std::string>{}))
+                report.library.assets.emplace_back(Utf8ToWide(path));
+            for (const auto& path : data.value("nas_fixed", std::vector<std::string>{}))
+                report.library.fixedAssets.emplace_back(Utf8ToWide(path));
+            const json copies = data.value("nas_copies", json::array());
+            for (const auto& row : copies)
+                report.library.copies.emplace_back(Utf8ToWide(row.value("from", "")),
+                                                   row.value("to", ""));
+            report.library.unreadable =
+                data.value("nas_unreadable", std::vector<std::string>{});
+        }
         report.missing = dependencies(data.value("missing", json::array()));
         report.unpacked = dependencies(data.value("unpacked", json::array()));
         const std::string validationError = data.value("validation_error", "");
@@ -1173,7 +1413,22 @@ private:
                 L"，File Output 节点 " + std::to_wstring(report.compositorOutputs.size()) +
                 L" 个，输出项 " + std::to_wstring(outputItems) + L" 个。";
             const int pending = report.pendingChanges;
-            if (report.preparedCopy)
+            if (report.library.enabled) {
+                report.summary += L"\n公司 NAS 模式：" +
+                    std::to_wstring(report.library.assets.size() +
+                                    report.library.fixedAssets.size()) +
+                    L" 个素材已在 NAS 上，直接原地使用";
+                if (!report.library.copies.empty())
+                    report.summary += L"；" + std::to_wstring(report.library.copies.size()) +
+                        L" 个文件只在本机，提交时会复制一份到共享库";
+                report.summary += L"。";
+                if (!report.library.fixedAssets.empty())
+                    report.summary += L"\n注意：链接文件里有 " +
+                        std::to_wstring(report.library.fixedAssets.size()) +
+                        L" 个素材写死了盘符（例如 " +
+                        report.library.fixedAssets.front().wstring() +
+                        L"），只有映射了相同盘符的电脑才能渲染。";
+            } else if (report.preparedCopy)
                 report.summary += L"\n已打包 " + std::to_wstring(report.packedCount) +
                     L" 项外部素材。";
             else if (pending > 0 && report.packedCount == 0)
@@ -1181,7 +1436,7 @@ private:
                     L" 项外部素材。";
             else
                 report.summary += L"\n工程无需重新打包，将直接使用原文件快照。";
-            if (report.bundledCount > 0)
+            if (report.bundledCount > 0 && !report.library.enabled)
                 report.summary += L"\n同级 tex 文件夹中的 " +
                     std::to_wstring(report.bundledCount) + L" 项素材会随工程包传输。";
             if (report.assetWarningsIgnored && !rows.empty()) {
@@ -1234,6 +1489,10 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
     }
     std::error_code ignored;
     fs::create_directories(outputDir, ignored);
+    // Company NAS mode writes images below the job folder of the library.
+    const bool nas = !request.artifactDir.empty();
+    const fs::path& artifactDir = nas ? request.artifactDir : outputDir;
+    const fs::path options = outputDir / L"render-options.json";
     const fs::path script = outputDir / L"render-package.py";
     const fs::path manifest = outputDir / L"render-package.json";
     const fs::path stopMarker = outputDir / L"stop-after-current";
@@ -1266,6 +1525,13 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
     }
     if (!WriteFileText(script, kBatchRenderScript)) {
         error = L"无法写入批量渲染脚本";
+        return false;
+    }
+    if (nas && !WriteFileText(options, json{
+            {"artifact_dir", WideToUtf8(artifactDir.wstring())},
+            {"version", request.requiredVersion},
+            {"known_missing", request.knownMissing}}.dump())) {
+        error = L"无法写入批量渲染参数";
         return false;
     }
     fs::remove(manifest, ignored);
@@ -1356,7 +1622,7 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
         reportFrameStarts(progress);
         const json startedRows = progress.value("started_at", json::object());
         const json endedRows = progress.value("ended_at", json::object());
-        CollectCompletedFrames(progress, outputDir, frames, completed,
+        CollectCompletedFrames(progress, artifactDir, frames, completed,
             [&](int frame, std::vector<RenderArtifact>& artifacts) {
                 FrameRenderTiming timing;
                 const int64_t started = startedRows.value(std::to_string(frame), int64_t{0});
@@ -1381,12 +1647,14 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
             Sleep(20);
         }
     });
+    std::vector<std::wstring> arguments = {
+        L"--background", L"--disable-autoexec", request.project.wstring(), L"--python",
+        script.wstring(), L"--", outputDir.wstring(), manifest.wstring(),
+        stopMarker.wstring(), Utf8ToWide(json(frames).dump()),
+        Utf8ToWide(outputTargets.dump()), phaseMutexName};
+    if (nas) arguments.push_back(options.wstring());
     const ProcessResult process = RunProcess(
-        blender,
-        {L"--background", L"--disable-autoexec", request.project.wstring(), L"--python",
-         script.wstring(), L"--", outputDir.wstring(), manifest.wstring(),
-         stopMarker.wstring(), Utf8ToWide(json(frames).dump()),
-         Utf8ToWide(outputTargets.dump()), phaseMutexName},
+        blender, arguments,
         log, &processStopRequested, std::chrono::milliseconds::zero(),
         [&] { collectProgress(false); });
     processFinished = true;

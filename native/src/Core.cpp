@@ -434,7 +434,23 @@ json PreflightReportToJson(const PreflightReport& report) {
         metadata["directory"] = WideToUtf8(target.directory.wstring());
         outputs.push_back(std::move(metadata));
     }
+    json library = json::object();
+    if (report.library.enabled) {
+        json assets = json::array(), fixed = json::array(), copies = json::array();
+        for (const auto& path : report.library.assets)
+            assets.push_back(WideToUtf8(path.wstring()));
+        for (const auto& path : report.library.fixedAssets)
+            fixed.push_back(WideToUtf8(path.wstring()));
+        for (const auto& [source, destination] : report.library.copies)
+            copies.push_back({{"from", WideToUtf8(source.wstring())}, {"to", destination}});
+        library = {{"work", WideToUtf8(report.library.work.wstring())},
+                   {"root", WideToUtf8(report.library.root.wstring())},
+                   {"job_id", report.library.jobId},
+                   {"assets", std::move(assets)}, {"fixed_assets", std::move(fixed)},
+                   {"copies", std::move(copies)}, {"unreadable", report.library.unreadable}};
+    }
     return {
+        {"library", std::move(library)},
         {"pass", report.passed},
         {"can_ignore_asset_warnings", report.canIgnoreAssetWarnings},
         {"asset_warnings_ignored", report.assetWarningsIgnored},
@@ -507,6 +523,23 @@ bool PreflightReportFromJson(const json& value, PreflightReport& report) {
         report.preparedProject = Utf8ToWide(value.value("prepared", ""));
         report.preparedCopy = value.value("prepared_copy", false);
         report.summary = Utf8ToWide(value.value("summary", ""));
+        const json library = value.value("library", json::object());
+        if (library.contains("work")) {
+            report.library.enabled = true;
+            report.library.work = Utf8ToWide(library.value("work", ""));
+            report.library.root = Utf8ToWide(library.value("root", ""));
+            report.library.jobId = library.value("job_id", "");
+            for (const auto& path : library.value("assets", std::vector<std::string>{}))
+                report.library.assets.emplace_back(Utf8ToWide(path));
+            for (const auto& path : library.value("fixed_assets", std::vector<std::string>{}))
+                report.library.fixedAssets.emplace_back(Utf8ToWide(path));
+            report.library.unreadable =
+                library.value("unreadable", std::vector<std::string>{});
+            const json copies = library.value("copies", json::array());
+            for (const auto& row : copies)
+                report.library.copies.emplace_back(Utf8ToWide(row.value("from", "")),
+                                                   row.value("to", ""));
+        }
         return true;
     } catch (...) {
         return false;
@@ -1022,6 +1055,7 @@ Config ConfigStore::Load() {
     config.nodeId = NewRandomHex(16);
     config.inviteCode = NewInviteCode();
     config.clusterToken = NewRandomHex(16);
+    // storageMode stays empty here: a new installation asks the user.
     if (!fs::exists(configPath_)) {
         NormalizeRenderSoftwareProfiles(config);
         std::wstring ignored;
@@ -1069,6 +1103,13 @@ Config ConfigStore::Load() {
         config.projectStoragePath = Utf8ToWide(
             data.value("project_storage_path",
                        WideToUtf8(dataDir_.wstring())));
+        config.storageMode = data.value("storage_mode", "local");
+        if (config.storageMode != "" && config.storageMode != "nas")
+            config.storageMode = "local";
+        config.sharedLibraryPath = Utf8ToWide(data.value("shared_library_path", ""));
+        config.sharedLibraryId = data.value("shared_library_id", "");
+        config.sharedLibraryChosen = Utf8ToWide(data.value("shared_library_chosen", ""));
+        config.defaultOutputPath = Utf8ToWide(data.value("default_output_path", ""));
         // Identity values generated above must be the same in every process
         // that reads this folder (desktop window, serve, command line).
         if (!data.contains("node_id") || !data.contains("cluster_token") ||
@@ -1122,6 +1163,11 @@ bool ConfigStore::Save(const Config& config, std::wstring& error) {
         {"silent_auto_start", normalized.silentAutoStart},
         {"project_storage_path",
          WideToUtf8(normalized.projectStoragePath.wstring())},
+        {"storage_mode", normalized.storageMode},
+        {"shared_library_path", WideToUtf8(normalized.sharedLibraryPath.wstring())},
+        {"shared_library_id", normalized.sharedLibraryId},
+        {"shared_library_chosen", WideToUtf8(normalized.sharedLibraryChosen.wstring())},
+        {"default_output_path", WideToUtf8(normalized.defaultOutputPath.wstring())},
     };
     return WriteFileAtomic(configPath_, data.dump(2), error);
 }

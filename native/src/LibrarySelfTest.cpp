@@ -1,0 +1,387 @@
+// Self-test of the company NAS mode. Two nodes in this process share a folder
+// that stands for the NAS; the mock renderer replaces Blender.
+
+#include "Library.hpp"
+
+#ifdef RM_DEV_TOOLS
+
+#include "Http.hpp"
+
+#include <functional>
+
+namespace rm {
+namespace {
+
+int FreePort() {
+    http::Server probe;
+    const int port = probe.bind_to_any_port("127.0.0.1");
+    probe.stop();
+    return port;
+}
+
+bool WaitUntil(const std::function<bool()>& condition, int seconds) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (condition()) return true;
+        Sleep(50);
+    }
+    return condition();
+}
+
+// Project data or images that were left on a local disk.
+std::vector<fs::path> LocalLeftovers(const fs::path& root) {
+    std::vector<fs::path> found;
+    std::error_code error;
+    for (const auto& entry : fs::recursive_directory_iterator(root, error)) {
+        const std::wstring extension = entry.path().extension().wstring();
+        if (extension == L".blend" || extension == L".png" || extension == L".exr" ||
+            extension == L".rmp" || extension == L".rmbundle")
+            found.push_back(entry.path());
+    }
+    return found;
+}
+
+std::wstring CheckPaths() {
+    const SharedLibrary named = LibraryAt(L"\\\\nas\\media\\RenderMesh", "lib-1");
+    const SharedLibrary numbered = LibraryAt(L"\\\\10.0.0.5\\media\\RenderMesh", "lib-1");
+    struct Case {
+        const wchar_t* path;
+        const char* reference;
+        const wchar_t* elsewhere;
+    };
+    const Case cases[] = {
+        {L"\\\\nas\\media\\RenderMesh\\jobs\\a\\s.blend", "library://jobs/a/s.blend",
+         L"\\\\10.0.0.5\\media\\RenderMesh\\jobs\\a\\s.blend"},
+        {L"\\\\NAS\\Media\\Projects\\t.png", "share://Projects/t.png",
+         L"\\\\10.0.0.5\\media\\Projects\\t.png"},
+        {L"\\\\nas\\other\\t.png", "net://nas/other/t.png", L"\\\\nas\\other\\t.png"},
+    };
+    for (const auto& value : cases) {
+        const std::string reference = MakeLibraryReference(named, value.path);
+        if (reference != value.reference ||
+            ResolveLibraryReference(numbered, reference) != fs::path(value.elsewhere))
+            return L"路径换算不正确：" + std::wstring(value.path) + L" → " +
+                Utf8ToWide(reference) + L" → " +
+                ResolveLibraryReference(numbered, reference).wstring();
+    }
+    for (const char* reference :
+         {"library://../secret", "library://a/../../b", "share://", "library:///abs",
+          "library://a\\..\\b", "library://C:/x", "net://server", "file:///c:/x"})
+        if (!ResolveLibraryReference(named, reference).empty())
+            return L"危险路径没有被拒绝：" + Utf8ToWide(reference);
+    if (NetworkShareRoot(L"\\\\nas\\media\\a\\b") != fs::path(L"\\\\nas\\media"))
+        return L"共享根目录识别错误";
+    FileStamp base{100, 50'000'000'000ull, false};
+    FileStamp rounded{100, 50'010'000'000ull, false};
+    FileStamp later{100, 50'100'000'000ull, false};
+    FileStamp longer{101, 50'000'000'000ull, false};
+    if (!base.Matches(rounded) || base.Matches(later) || base.Matches(longer))
+        return L"素材时间比较错误";
+    return {};
+}
+
+class TestFarm {
+public:
+    explicit TestFarm(const fs::path& root)
+        : root_(root), share_(root / L"nas"), projects_(share_ / L"Projects" / L"shot") {}
+
+    std::wstring Run() {
+        fs::create_directories(projects_ / L"tex");
+        WriteFileText(projects_ / L"shot.blend", "PROJECT-V1");
+        WriteFileText(projects_ / L"tex" / L"wood.png", "TEXTURE-V1");
+        std::wstring error = Start();
+        if (error.empty()) error = RenderInPlace();
+        if (error.empty()) error = RejectBadResults();
+        if (error.empty()) error = StopOnChangedAsset();
+        if (error.empty()) error = PauseWhileAway();
+        if (error.empty()) error = DeleteOnlyOwnFiles();
+        if (origin_) origin_->Stop();
+        if (worker_) worker_->Stop();
+        return error;
+    }
+
+private:
+    std::unique_ptr<NodeApp> MakeNode(const wchar_t* folder, const std::string& id) {
+        ConfigStore store(root_ / folder);
+        Config config = store.Load();
+        config.nodeId = id;
+        config.nodeName = id;
+        config.inviteCode = "246810";
+        config.clusterToken = "library-self-test-token";
+        config.httpPort = FreePort();
+        config.discoveryPort = 0;
+        config.shareEnabled = true;
+        config.idleAfterSeconds = 1;
+        return std::make_unique<NodeApp>(std::move(store), config, true,
+                                         std::chrono::milliseconds(4000));
+    }
+
+    std::wstring Start() {
+        if (!ConfigStore(root_ / L"fresh").Load().storageMode.empty())
+            return L"新安装没有进入首次选择";
+        fs::create_directories(root_ / L"upgraded");
+        WriteFileText(root_ / L"upgraded" / L"config.json",
+                      R"({"node_id":"old","cluster_token":"0123456789abcdef","invite_code":"123456"})");
+        if (ConfigStore(root_ / L"upgraded").Load().storageMode != "local")
+            return L"0.3.0 的配置升级后没有保持本地模式";
+        origin_ = MakeNode(L"origin", "library-origin");
+        worker_ = MakeNode(L"worker", "library-worker");
+        std::wstring error, workerLibrary;
+        if (!worker_->Start(error) || !origin_->Start(error)) return error;
+        // The share has other content, so both must end up in its subfolder.
+        if (!origin_->ConfigureLibrary(share_, error) ||
+            !worker_->ConfigureLibrary(share_ / L"RenderMesh", workerLibrary))
+            return L"无法建立共享库：" + error + workerLibrary;
+        const Config config = origin_->GetConfig();
+        library_ = LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+        if (library_.root.filename() != L"RenderMesh" ||
+            worker_->GetConfig().sharedLibraryId != library_.id)
+            return L"两台电脑没有连接到同一个共享库";
+        if (!origin_->AddManualPeer(
+                "127.0.0.1:" + std::to_string(worker_->GetConfig().httpPort), error))
+            return error;
+        if (!WaitUntil([&] {
+                return origin_->LibraryState().Online() && worker_->LibraryState().Online() &&
+                    WorkerIsReady();
+            }, 15))
+            return L"共享库没有上线：" + origin_->LibraryState().message;
+        return {};
+    }
+
+    bool WorkerIsReady() const {
+        for (const auto& peer : origin_->Peers())
+            if (peer.nodeId == "library-worker")
+                return peer.libraryReady && peer.libraryId == library_.id &&
+                    !peer.supportsProjectCache;
+        return false;
+    }
+
+    std::string Submit(const std::string& name, std::wstring& error) {
+        PreflightReport report;
+        if (!origin_->BeginLibraryPreparation(report.library, error)) return {};
+        report.passed = true;
+        report.software = "blender";
+        report.sourceProject = projects_ / L"shot.blend";
+        report.preparedProject = report.sourceProject;
+        report.sceneName = "Scene";
+        report.softwareVersion = "5.2";
+        report.renderEngine = "CYCLES";
+        report.outputFormat = "PNG";
+        report.outputExtension = ".png";
+        report.frameStart = 1;
+        report.frameEnd = 12;
+        for (int frame = 1; frame <= 12; ++frame)
+            report.primaryOutputs[frame] =
+                projects_ / L"render" / (L"img_" + std::to_wstring(frame) + L".png");
+        OutputTarget target;
+        target.id = "output-0";
+        target.name = "File Output";
+        target.directory = projects_ / L"render" / L"AOV";
+        target.sceneName = "Scene";
+        target.nodePath = {0};
+        report.compositorOutputs.push_back(target);
+        report.library.assets.push_back(projects_ / L"tex" / L"wood.png");
+        return origin_->CreatePreparedDraft(name, report, error);
+    }
+
+    bool WaitStage(const std::string& id, JobStage stage, int seconds) const {
+        return WaitUntil([&] {
+            const auto job = origin_->FindJob(id);
+            return job && job->stage == stage;
+        }, seconds);
+    }
+
+    std::wstring Describe(const std::string& id) const {
+        const auto job = origin_->FindJob(id);
+        if (!job) return L"任务不存在";
+        std::wstring text = L"stage=" + std::to_wstring(static_cast<int>(job->stage));
+        for (const auto& frame : job->frames)
+            text += L"; " + std::to_wstring(frame.frame) + L"=" +
+                std::to_wstring(static_cast<int>(frame.state)) +
+                (frame.error.empty() ? L"" : L" " + Utf8ToWide(frame.error));
+        for (const auto& transfer : job->projectTransfers)
+            text += L"; " + Utf8ToWide(transfer.nodeName + "=" + transfer.error);
+        return text;
+    }
+
+    // Submits a job and renders its test frame.
+    std::string StartJob(const std::string& name, int lastFrame, std::wstring& error) {
+        const std::string id = Submit(name, error);
+        if (id.empty()) return {};
+        if (!WaitStage(id, JobStage::ReadyToConfigure, 15) ||
+            !origin_->ConfigureAndStartTest(id, 1, lastFrame, 1, 2, L"1", error) ||
+            !WaitStage(id, JobStage::TestCompleted, 20)) {
+            error += L" " + Describe(id);
+            return {};
+        }
+        return id;
+    }
+
+    std::wstring RenderInPlace() {
+        std::wstring error;
+        const std::string id = StartJob("shot 010", 6, error);
+        if (id.empty()) return L"NAS 任务没有完成测试帧：" + error;
+        // The artist keeps working on the original; the job keeps its version.
+        WriteFileText(projects_ / L"shot.blend", "PROJECT-V2-EDITED");
+        if (!origin_->StartFullRender(id, error)) return error;
+        if (origin_->SourceChangeNotice(id).empty()) return L"没有提示原工程已更新";
+        if (!WaitStage(id, JobStage::Completed, 30))
+            return L"NAS 任务没有完成：" + Describe(id);
+        const auto job = origin_->FindJob(id);
+        bool worker = false;
+        const fs::path folder = library_.OutputsDir() / Utf8ToWide("shot 010-" + id.substr(0, 6));
+        for (const auto& frame : job->frames) {
+            worker = worker || frame.assignedNodeId == "library-worker";
+            const std::string number = std::to_string(frame.frame);
+            if (frame.output != folder / Utf8ToWide("img_" + number + ".png") ||
+                ReadFileText(frame.output) != "PROJECT-V1 frame " + number)
+                return L"输出位置或工程版本不正确：" + frame.output.wstring();
+            if (!fs::is_regular_file(folder / L"AOV" / Utf8ToWide("pass_" + number + ".exr")))
+                return L"合成器输出没有写到任务文件夹";
+        }
+        if (!worker) return L"远端电脑没有参与 NAS 渲染：" + Describe(id);
+        std::error_code ignored;
+        const fs::path work = library_.JobDir(id) / L"work";
+        if (!WaitUntil([&] { return !fs::exists(work) || fs::is_empty(work, ignored); }, 5))
+            return L"NAS 临时文件没有清理";
+        for (const wchar_t* node : {L"origin", L"worker"}) {
+            const auto leftovers = LocalLeftovers(root_ / node);
+            if (!leftovers.empty())
+                return L"本机留下了工程或图片：" + leftovers.front().wstring();
+        }
+        if (!WaitUntil([&] { return fs::is_regular_file(library_.JobDir(id) / L"job.json"); }, 20))
+            return L"任务记录没有写入共享库";
+        finished_ = id;
+        WriteFileText(projects_ / L"shot.blend", "PROJECT-V1");
+        // A restart reads the same paths back.
+        ConfigStore store(root_ / L"origin");
+        const Config config = store.Load();
+        NodeApp reopened(std::move(store), config, true);
+        const auto stored = reopened.FindJob(id);
+        if (!stored || !stored->Library() || stored->outputDirectory != job->outputDirectory ||
+            stored->preparedProject != job->preparedProject ||
+            stored->frames.front().output != job->frames.front().output)
+            return L"NAS 任务记录重新读取后路径不一致";
+        return {};
+    }
+
+    std::wstring RejectBadResults() {
+        http::Client client("127.0.0.1", origin_->GetConfig().httpPort);
+        const http::Headers headers = {{"X-RM-Token", origin_->GetConfig().clusterToken}};
+        auto post = [&](const json& body) {
+            const auto response =
+                client.Post("/v6/library/result", headers, body.dump(), "application/json");
+            return response ? response->status : 0;
+        };
+        json body = {{"task", finished_ + "-2"}, {"package", "stale"}, {"attempt", "stale"},
+                     {"outcome", "completed"},
+                     {"artifacts", {{{"logical", "primary"}, {"file", "work/stale/x.png"}}}}};
+        if (post(body) != 409) return L"过期的结果没有被拒绝";
+        body["artifacts"][0]["file"] = "work/stale/../../../x.png";
+        if (post(body) != 422) return L"越界的结果路径没有被拒绝";
+        Peer legacy;
+        legacy.supportsProjectCache = true;
+        if (PeerAcceptsJob(*origin_->FindJob(finished_), legacy))
+            return L"NAS 任务会被派给不支持的旧版本";
+        return {};
+    }
+
+    std::wstring StopOnChangedAsset() {
+        std::wstring error;
+        const std::string id = StartJob("changed", 12, error);
+        if (id.empty()) return L"素材变更测试没有开始：" + error;
+        WriteFileText(projects_ / L"tex" / L"wood.png", "TEXTURE-V2-LONGER");
+        if (!origin_->StartFullRender(id, error)) return error;
+        if (!WaitStage(id, JobStage::Failed, 30))
+            return L"素材被修改后任务没有停止：" + Describe(id);
+        size_t explained = 0;
+        for (const auto& frame : origin_->FindJob(id)->frames)
+            explained += frame.error.find(WideToUtf8(L"被修改")) != std::string::npos;
+        if (!explained) return L"没有说明素材被修改：" + Describe(id);
+        WriteFileText(projects_ / L"tex" / L"wood.png", "TEXTURE-V1");
+        return {};
+    }
+
+    std::wstring PauseWhileAway() {
+        std::wstring error;
+        const std::string id = StartJob("outage", 12, error);
+        if (id.empty()) return L"断线测试没有开始：" + error;
+        const fs::path away = share_ / L"RenderMesh-away";
+        if (!origin_->StartFullRender(id, error)) return error;
+        // Take the library away between two files that are in use.
+        if (!WaitUntil([&] {
+                std::error_code renameError;
+                fs::rename(library_.root, away, renameError);
+                return !renameError;
+            }, 15))
+            return L"无法模拟 NAS 断开";
+        const bool noticed = WaitUntil([&] { return !origin_->LibraryState().Online(); }, 10);
+        Sleep(2500);
+        const auto paused = origin_->FindJob(id);
+        size_t completed = 0, failed = 0;
+        for (const auto& frame : paused->frames) {
+            completed += frame.state == TaskState::Completed;
+            failed += frame.state == TaskState::Failed;
+        }
+        PreflightReport blocked;
+        const bool refused = !origin_->BeginLibraryPreparation(blocked.library, error);
+        const bool recreated = fs::exists(library_.root);
+        std::error_code restoreError;
+        if (recreated) RemoveTree(library_.root);
+        fs::rename(away, library_.root, restoreError);
+        if (restoreError) return L"无法恢复模拟的 NAS";
+        if (!noticed || !refused) return L"NAS 断开没有被发现";
+        if (failed || completed == paused->frames.size())
+            return L"NAS 断开时任务没有暂停：" + Describe(id);
+        for (const wchar_t* node : {L"origin", L"worker"})
+            if (const auto leftovers = LocalLeftovers(root_ / node); !leftovers.empty())
+                return L"NAS 断开后写到了本机：" + leftovers.front().wstring();
+        if (!WaitStage(id, JobStage::Completed, 60))
+            return L"NAS 恢复后任务没有继续：" + Describe(id);
+        deleted_ = id;
+        return {};
+    }
+
+    std::wstring DeleteOnlyOwnFiles() {
+        std::wstring error;
+        const fs::path images = origin_->FindJob(deleted_)->outputDirectory;
+        // Another computer owns this one.
+        if (RetireLibraryJob(library_, finished_, "library-worker", error))
+            return L"删掉了别的电脑提交的任务";
+        if (!origin_->DeleteJob(deleted_, error)) return error;
+        if (!WaitUntil([&] { return !fs::exists(library_.JobDir(deleted_)); }, 10))
+            return L"任务文件没有从共享库删除";
+        if (!fs::is_regular_file(images / L"img_1.png") ||
+            !fs::is_regular_file(library_.JobDir(finished_) / L"project.json") ||
+            !fs::is_regular_file(projects_ / L"shot.blend") ||
+            !fs::is_regular_file(projects_ / L"tex" / L"wood.png"))
+            return L"删除任务时误删了成片、原工程或其他任务";
+        if (!origin_->UseLocalStorage(error) || origin_->GetConfig().UsesLibrary() ||
+            !origin_->FindJob(finished_))
+            return L"切换回本地模式失败";
+        return {};
+    }
+
+    fs::path root_, share_, projects_;
+    SharedLibrary library_;
+    std::unique_ptr<NodeApp> origin_, worker_;
+    std::string finished_, deleted_;
+};
+
+}  // namespace
+
+bool RunLibrarySelfTest(const fs::path& root, std::wstring& report) {
+    std::wstring error = CheckPaths();
+    if (error.empty()) {
+        AllowLocalLibraryForSelfTest(true);
+        error = TestFarm(root).Run();
+        AllowLocalLibraryForSelfTest(false);
+    }
+    if (error.empty()) return true;
+    report = L"NAS 模式自检失败：" + error;
+    return false;
+}
+
+}  // namespace rm
+
+#endif  // RM_DEV_TOOLS

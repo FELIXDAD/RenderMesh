@@ -20,6 +20,13 @@ struct RenderPackageRequest {
     std::string outputFormat;
     std::string outputExtension;
     std::vector<OutputTarget> outputs;
+    // Company NAS mode: images are written here, below the job folder of the
+    // library, while `outputDir` keeps the small control files on this
+    // computer. The project must open with `requiredVersion` and every file it
+    // needs must be readable, except the names in `knownMissing`.
+    fs::path artifactDir;
+    std::string requiredVersion;
+    std::vector<std::string> knownMissing;
     // Remote work stops after the current frame when the user returns.
     bool stopAfterCurrentOnActivity = false;
     // Application exit: terminate immediately.
@@ -60,10 +67,14 @@ public:
     // external files and, only when needed, writes a self-contained copy into
     // `workDir`. Never renders project frames on the submitting computer.
     // `inspectOnly` reports what preparation would do without writing a copy.
+    // With `library` the copy goes to its work folder on the NAS, files that
+    // are already on the network stay where they are, and only files of this
+    // computer are listed for copying. `workDir` then holds scripts and logs.
     virtual PreflightReport Prepare(
         const Config& config, const fs::path& dataDir, const fs::path& project,
         const fs::path& workDir, bool ignoreAssetWarnings,
-        std::atomic<bool>* cancel, bool inspectOnly = false) const = 0;
+        std::atomic<bool>* cancel, bool inspectOnly = false,
+        const LibraryPreparation* library = nullptr) const = 0;
 
     // Checks that this computer can render a project with the given
     // application version, render engine and GPU requirement.

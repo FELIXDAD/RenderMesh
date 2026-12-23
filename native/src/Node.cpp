@@ -5,6 +5,7 @@
 #include "Render.hpp"
 #include "UiModel.hpp"
 #include "Http.hpp"
+#include "Library.hpp"
 
 #include <algorithm>
 #include <cwctype>
@@ -200,6 +201,15 @@ std::string StoredPathText(const fs::path& path, const fs::path& storageRoot) {
     return WideToUtf8(path.wstring());
 }
 
+// Paths of a library job are stored as references, so that the record stays
+// valid when the NAS gets another drive letter or server name.
+std::string StoredJobPath(const RenderJob& job, const fs::path& path,
+                          const fs::path& storageRoot) {
+    std::string text = StoredPathText(path, storageRoot);
+    if (!job.Library() || text.empty() || text.starts_with("storage://")) return text;
+    return MakeLibraryReference(LibraryAt(job.libraryRoot, job.libraryId), path);
+}
+
 fs::path LoadStoredPath(const std::string& text, const fs::path& storageRoot) {
     constexpr std::string_view prefix = "storage://";
     if (!text.starts_with(prefix)) return Utf8ToWide(text);
@@ -210,6 +220,14 @@ fs::path LoadStoredPath(const std::string& text, const fs::path& storageRoot) {
     for (const auto& component : relative)
         if (component == L"." || component == L"..") return {};
     return (storageRoot / relative).lexically_normal();
+}
+
+fs::path LoadJobPath(const RenderJob& job, const std::string& text,
+                     const fs::path& storageRoot) {
+    for (const std::string_view scheme : {"library://", "share://", "net://", "path://"})
+        if (text.starts_with(scheme))
+            return ResolveLibraryReference(LibraryAt(job.libraryRoot, job.libraryId), text);
+    return LoadStoredPath(text, storageRoot);
 }
 
 fs::path RebaseManagedPath(
@@ -806,6 +824,42 @@ std::string PeerDirectoryProof(
         "peer-directory-v1|" + nodeId + "|" + challenge + "|" + peers.dump());
 }
 
+// Company NAS mode is announced in extra fields with their own proof. The
+// protocol number stays the same: releases without library support ignore the
+// fields, and their discovery signature does not cover unknown ones.
+std::string LibraryCapabilityProof(
+    const Config& config, const std::string& nodeId, const std::string& nonce,
+    int version, const std::string& libraryId, bool ready) {
+    return HmacSha256(
+        config.clusterToken, "shared-library-v1|" + nodeId + "|" + nonce + "|" +
+            std::to_string(version) + "|" + libraryId + "|" + (ready ? "1" : "0"));
+}
+
+void AddLibraryCapability(const Config& config, bool ready, json& message) {
+    if (!config.UsesLibrary()) return;
+    message["library_version"] = kLibraryProtocol;
+    message["library_id"] = config.sharedLibraryId;
+    message["library_ready"] = ready;
+}
+
+// `authenticated` is true when the whole message is covered by a signature.
+void ReadLibraryCapability(const Config& config, const json& message,
+                           bool authenticated, Peer& peer) {
+    peer.libraryId.clear();
+    peer.libraryReady = false;
+    const std::string id = message.value("library_id", "");
+    const int version = message.value("library_version", 0);
+    const bool ready = message.value("library_ready", false);
+    if (!SafeId(id) || version != kLibraryProtocol) return;
+    if (!authenticated && !ConstantTimeEqual(
+            message.value("library_proof", ""),
+            LibraryCapabilityProof(config, message.value("node_id", ""),
+                                   message.value("nonce", ""), version, id, ready)))
+        return;
+    peer.libraryId = id;
+    peer.libraryReady = ready;
+}
+
 std::string DirectStatusProof(
     const Config& config, const std::string& nodeId,
     const std::string& challenge, const json& snapshot) {
@@ -928,6 +982,8 @@ void PreserveAuthenticatedV2Metadata(Peer& candidate, const Peer& existing) {
     candidate.cpuModel = existing.cpuModel;
     candidate.gpuModels = existing.gpuModels;
     candidate.activity = existing.activity;
+    candidate.libraryId = existing.libraryId;
+    candidate.libraryReady = existing.libraryReady;
 }
 
 bool IsSameVersionCompatibilityBeacon(const Peer& candidate, const Peer& existing) {
@@ -1408,11 +1464,39 @@ fs::path FrameLogDestination(const fs::path& dataDir, const std::string& jobId, 
         (L"frame-" + std::to_wstring(frame) + L".log");
 }
 
+// Library jobs collect all images in one folder per job. The images of a File
+// Output node go to a subfolder that keeps the name of the node's folder.
+fs::path LibraryCompositorFolder(const RenderJob& job, const OutputTarget& target) {
+    auto folder = [](const OutputTarget& value) {
+        fs::path directory = value.directory.lexically_normal();
+        if (!directory.has_filename()) directory = directory.parent_path();
+        return SafeExportFolderComponent(directory.filename().wstring());
+    };
+    const std::wstring name = folder(target);
+    const bool shared = std::count_if(
+        job.compositorOutputs.begin(), job.compositorOutputs.end(),
+        [&](const OutputTarget& value) {
+            return _wcsicmp(folder(value).c_str(), name.c_str()) == 0;
+        }) > 1;
+    return job.outputDirectory /
+        (shared ? name + L"-" + Utf8ToWide(target.id) : name);
+}
+
 std::optional<fs::path> ResultDestination(
     const fs::path& dataDir, const RenderJob& job, int frame,
     const std::string& logicalPath) {
+    if (job.Library() && !job.outputDirectory.is_absolute()) return std::nullopt;
     if (logicalPath == "primary") {
         auto configured = job.primaryOutputs.find(frame);
+        if (job.Library() && configured != job.primaryOutputs.end() &&
+            configured->second.has_filename())
+            return job.outputDirectory / configured->second.filename();
+        if (job.Library()) {
+            const std::string number = std::to_string(frame);
+            return job.outputDirectory / Utf8ToWide(
+                "frame_" + std::string(6 - std::min<size_t>(6, number.size()), '0') +
+                number + job.outputExtension);
+        }
         if (configured != job.primaryOutputs.end() && configured->second.is_absolute())
             return configured->second;
         std::wstring frameText = std::to_wstring(frame);
@@ -1436,6 +1520,7 @@ std::optional<fs::path> ResultDestination(
     for (const auto& component : relative)
         safe = safe && component != L".." && component != L".";
     if (!safe) return std::nullopt;
+    if (job.Library()) return LibraryCompositorFolder(job, *target) / relative;
     return target->directory / relative;
 }
 
@@ -1449,6 +1534,98 @@ std::map<std::string, fs::path> PublishedArtifactPaths(
             published[logical] = *destination;
     }
     return published;
+}
+
+// Publishes rendered files that are already on the NAS. Every file is renamed
+// to a temporary name in the target folder and then to its final name, so a
+// reader never sees half an image and no data crosses the network again. A
+// failure restores the previous files and puts the sources back for a retry.
+// `unavailable` tells that the NAS is away and the same call can work later.
+bool PublishLibraryFiles(
+    const std::vector<std::pair<fs::path, fs::path>>& files, const fs::path& outputFolder,
+    const std::string& lease, std::wstring& error, bool& unavailable,
+    std::atomic<bool>* cancel) {
+    struct Publication {
+        fs::path source, destination, temporary, backup;
+        bool staged = false, hadBackup = false, published = false;
+    };
+    std::vector<Publication> publications;
+    DWORD code = ERROR_SUCCESS;
+    auto rename = [&](const fs::path& from, const fs::path& to) {
+        // Previewers and virus scanners can hold an image for a moment.
+        for (int attempt = 0; attempt < 12; ++attempt) {
+            if (MoveFileExW(from.c_str(), to.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                return true;
+            code = GetLastError();
+            if (code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION &&
+                code != ERROR_ACCESS_DENIED)
+                return false;
+            Sleep(150);
+        }
+        return false;
+    };
+    auto fail = [&](const std::wstring& message) {
+        error = message;
+        for (auto it = publications.rbegin(); it != publications.rend(); ++it) {
+            const DWORD keep = code;
+            if (it->published) rename(it->destination, it->source);
+            else if (it->staged) rename(it->temporary, it->source);
+            if (it->hadBackup) rename(it->backup, it->destination);
+            code = keep;
+        }
+        unavailable = unavailable || IsNetworkOutage(code);
+        return false;
+    };
+    // Only the folder of the job may be created again. When its parent is gone,
+    // the NAS or the folder above moved; never build a new tree in its place.
+    unavailable = false;
+    if (!CreateDirectoryW(outputFolder.c_str(), nullptr) &&
+        GetLastError() != ERROR_ALREADY_EXISTS) {
+        code = GetLastError();
+        unavailable = code == ERROR_PATH_NOT_FOUND;
+        return fail(L"输出文件夹不可用 " + outputFolder.wstring() + L"：" +
+                    DescribeNetworkError(code));
+    }
+    for (const auto& [source, destination] : files) {
+        if (cancel && cancel->load()) return fail(L"结果发布已取消");
+        std::error_code folderError;
+        fs::create_directories(destination.parent_path(), folderError);
+        Publication publication{source, destination, destination, destination};
+        publication.temporary += Utf8ToWide(".rendermesh-" + lease + ".tmp");
+        publication.backup += Utf8ToWide(".rendermesh-" + lease + ".bak");
+        publications.push_back(publication);
+        auto& current = publications.back();
+        current.staged = rename(source, current.temporary);
+        if (!current.staged && code == ERROR_NOT_SAME_DEVICE) {
+            // The output folder is on another share than the library.
+            std::wstring copyError;
+            if (CopyFileCancellable(source, current.temporary, cancel, copyError)) {
+                DeleteFileW(source.c_str());
+                current.staged = true;
+            } else {
+                code = GetLastError();
+            }
+        }
+        if (!current.staged)
+            return fail(L"无法把结果写入输出文件夹 " + destination.parent_path().wstring() +
+                        L"：" + DescribeNetworkError(code));
+    }
+    for (auto& publication : publications) {
+        if (GetFileAttributesW(publication.destination.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (!rename(publication.destination, publication.backup))
+                return fail(L"无法替换已有的输出 " + publication.destination.wstring() + L"：" +
+                            DescribeNetworkError(code));
+            publication.hadBackup = true;
+        }
+        if (!rename(publication.temporary, publication.destination))
+            return fail(L"无法发布渲染结果 " + publication.destination.wstring() + L"：" +
+                        DescribeNetworkError(code));
+        publication.published = true;
+    }
+    for (const auto& publication : publications)
+        if (publication.hadBackup) DeleteFileW(publication.backup.c_str());
+    return true;
 }
 
 bool PublishResultArtifacts(
@@ -1650,6 +1827,19 @@ const char* TaskStateName(TaskState state) {
     return "unknown";
 }
 
+const char* LibraryHealthName(LibraryHealth health) {
+    switch (health) {
+        case LibraryHealth::Disabled: return "disabled";
+        case LibraryHealth::Checking: return "checking";
+        case LibraryHealth::Online: return "online";
+        case LibraryHealth::Offline: return "offline";
+        case LibraryHealth::WrongLibrary: return "wrong_library";
+        case LibraryHealth::ReadOnly: return "read_only";
+        case LibraryHealth::LowSpace: return "low_space";
+    }
+    return "offline";
+}
+
 const char* TransferStateName(ProjectTransferState state) {
     switch (state) {
         case ProjectTransferState::Pending: return "pending";
@@ -1695,6 +1885,9 @@ json JobJson(const RenderJob& job, bool withFrames) {
         {"created_at", UnixMilliseconds(job.createdAt)},
         {"finished_at", UnixMilliseconds(job.finishedAt)},
         {"transfers", std::move(transfers)},
+        {"storage", job.Library() ? "nas" : "local"},
+        {"project_file", WideToUtf8(job.preparedProject.wstring())},
+        {"output_directory", WideToUtf8(job.outputDirectory.wstring())},
     };
     if (withFrames) {
         json frames = json::array();
@@ -1713,6 +1906,12 @@ json JobJson(const RenderJob& job, bool withFrames) {
 
 }  // namespace
 
+bool PeerAcceptsJob(const RenderJob& job, const Peer& peer) {
+    if (job.Library()) return peer.libraryReady && peer.libraryId == job.libraryId;
+    return peer.supportsProjectCache &&
+        (!job.projectBundle || PeerSupportsProjectBundle(peer));
+}
+
 std::wstring LocalEndpointSummary(int port) {
     auto addresses = LocalIPv4Addresses();
     if (addresses.empty()) return L"127.0.0.1:" + std::to_wstring(port);
@@ -1723,6 +1922,98 @@ std::wstring LocalEndpointSummary(int port) {
     }
     return summary;
 }
+
+// Result of one frame of a library job, as its render node reports it.
+enum class LibraryOutcome {
+    Completed,
+    Failed,       // Blender could not render the frame
+    Retry,        // stopped before the frame; render it again
+    Unavailable,  // the NAS did not answer; render it again later
+    NoAccess,     // this computer cannot render the job, others may
+    Changed,      // project files changed after the submission: stop the job
+};
+
+struct LibraryFrameResult {
+    std::string taskId;
+    std::string packageId;
+    std::string attemptToken;  // lease of a remote computer; empty for this one
+    LibraryOutcome outcome = LibraryOutcome::Failed;
+    std::string error;
+    bool transient = false;    // the error looks like a file or network problem
+    std::vector<RenderArtifact> artifacts;
+    FrameRenderTiming timing;
+};
+
+const char* LibraryOutcomeName(LibraryOutcome outcome) {
+    switch (outcome) {
+        case LibraryOutcome::Completed: return "completed";
+        case LibraryOutcome::Failed: return "failed";
+        case LibraryOutcome::Retry: return "retry";
+        case LibraryOutcome::Unavailable: return "unavailable";
+        case LibraryOutcome::NoAccess: return "no_access";
+        case LibraryOutcome::Changed: return "changed";
+    }
+    return "failed";
+}
+
+std::optional<LibraryOutcome> ParseLibraryOutcome(std::string_view name) {
+    for (const LibraryOutcome outcome :
+         {LibraryOutcome::Completed, LibraryOutcome::Failed, LibraryOutcome::Retry,
+          LibraryOutcome::Unavailable, LibraryOutcome::NoAccess, LibraryOutcome::Changed})
+        if (name == LibraryOutcomeName(outcome)) return outcome;
+    return std::nullopt;
+}
+
+LibraryOutcome OutcomeForAssets(AssetState state) {
+    switch (state) {
+        case AssetState::Ok: return LibraryOutcome::Completed;
+        case AssetState::Changed: return LibraryOutcome::Changed;
+        case AssetState::NoAccess: return LibraryOutcome::NoAccess;
+        case AssetState::Unavailable: return LibraryOutcome::Unavailable;
+        case AssetState::Cancelled: return LibraryOutcome::Retry;
+    }
+    return LibraryOutcome::Failed;
+}
+
+// Blender and Python report a lost connection only as text.
+bool LooksLikeFileProblem(const std::wstring& error) {
+    for (const wchar_t* text : {L"OSError", L"WinError", L"Errno", L"PermissionError",
+                                L"cannot save", L"Cannot save", L"could not", L"Could not",
+                                L"No such file", L"Unable to", L"Cannot read",
+                                L"cannot read", L"Primary render output missing"})
+        if (error.find(text) != std::wstring::npos) return true;
+    return false;
+}
+
+// Thread that can hang in a file operation while SMB waits for a server.
+// Join() cancels such an operation, so the application still closes quickly.
+class NetworkThread {
+public:
+    template <typename Function>
+    void Start(Function function) {
+        thread_ = std::thread([this, function = std::move(function)] {
+            HANDLE handle = nullptr;
+            DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                            &handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            handle_ = handle;
+            function();
+        });
+    }
+    void Join() {
+        if (!thread_.joinable()) return;
+        while (!handle_.load()) Sleep(1);
+        const HANDLE handle = handle_.load();
+        for (int step = 0; WaitForSingleObject(handle, 100) == WAIT_TIMEOUT; ++step)
+            if (step >= 20) CancelSynchronousIo(handle);
+        thread_.join();
+        CloseHandle(handle);
+        handle_ = nullptr;
+    }
+
+private:
+    std::thread thread_;
+    std::atomic<HANDLE> handle_{nullptr};
+};
 
 struct NodeApp::Impl {
     explicit Impl(NodeApp* app, std::chrono::milliseconds grace)
@@ -1789,8 +2080,357 @@ struct NodeApp::Impl {
     std::thread peerExchangeThread;
     std::thread schedulerThread;
     std::array<std::thread, 2> projectSyncThreads;
-    std::thread workerThread;
+    NetworkThread workerThread;
     std::thread cacheThread;
+
+    // Company NAS mode. Only `libraryThread` probes the server; everybody else
+    // reads the last status, because a dead server can block a call for a minute.
+    NetworkThread libraryThread;
+    mutable std::mutex libraryMutex;
+    std::condition_variable libraryCv;
+    LibraryStatus libraryStatus;
+    bool libraryWake = false;
+    bool libraryProbing = false;
+    std::chrono::steady_clock::time_point libraryProbeStartedAt{};
+    // Guarded by stateMutex: frames whose images are being published, and jobs
+    // that this computer renders again only after a pause.
+    std::set<std::string> publishingTasks;
+    std::map<std::string, std::chrono::steady_clock::time_point> localLibraryRetryAt;
+
+    LibraryStatus CurrentLibraryStatus() const {
+        LibraryStatus status;
+        if (!owner->GetConfig().UsesLibrary()) return status;
+        std::scoped_lock lock(libraryMutex);
+        status = libraryStatus;
+        if (libraryProbing && std::chrono::steady_clock::now() - libraryProbeStartedAt >
+                                  std::chrono::seconds(12)) {
+            status.health = LibraryHealth::Offline;
+            status.message = L"NAS 没有响应，正在等待它恢复";
+        } else if (status.health == LibraryHealth::Disabled) {
+            status.health = LibraryHealth::Checking;
+            status.message = L"正在连接 NAS 共享库……";
+        }
+        return status;
+    }
+
+    void WakeLibrary(bool forget) {
+        {
+            std::scoped_lock lock(libraryMutex);
+            libraryWake = true;
+            if (forget) libraryStatus = {};
+        }
+        libraryCv.notify_all();
+    }
+
+    // Keeps a readable copy of each job record next to its project. This
+    // computer is the only writer; its own record in the data folder decides.
+    void MirrorJobRecords(const SharedLibrary& library,
+                          std::map<std::string, uint64_t>& mirrored) {
+        std::vector<std::pair<std::string, std::string>> records;
+        {
+            std::scoped_lock lock(stateMutex);
+            for (const auto& job : jobs)
+                if (job.libraryId == library.id &&
+                    job.artifactsPurgedAt.time_since_epoch() ==
+                        std::chrono::system_clock::duration::zero())
+                    records.emplace_back(job.id, SerializeJob(job).dump(1));
+        }
+        for (const auto& [id, text] : records) {
+            const uint64_t fingerprint = RecordFingerprint(text);
+            auto stored = mirrored.find(id);
+            if (stored != mirrored.end() && stored->second == fingerprint) continue;
+            const fs::path directory = library.JobDir(id);
+            if (GetFileAttributesW(directory.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            std::wstring error;
+            if (!WriteFileAtomic(directory / L"job.json", text, error)) return;
+            mirrored[id] = fingerprint;
+        }
+    }
+
+    void LibraryLoop() {
+        std::string connectedId;
+        std::map<std::string, uint64_t> mirrored;
+        uint64_t mirroredRevision = 0;
+        auto nextNodeRecord = std::chrono::steady_clock::time_point{};
+        auto nextSweep = std::chrono::steady_clock::time_point{};
+        auto nextMirror = std::chrono::steady_clock::time_point{};
+        while (!stopRequested.load()) {
+            const Config config = owner->GetConfig();
+            LibraryStatus next;
+            if (config.UsesLibrary()) {
+                const SharedLibrary library =
+                    LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+                {
+                    std::scoped_lock lock(libraryMutex);
+                    libraryProbing = true;
+                    libraryProbeStartedAt = std::chrono::steady_clock::now();
+                }
+                next = ProbeLibrary(library);
+                const auto now = std::chrono::steady_clock::now();
+                if (next.Online() && now >= nextNodeRecord) {
+                    std::wstring error;
+                    if (WriteLibraryNodeRecord(library, config.nodeId, config.nodeName, error)) {
+                        nextNodeRecord = now + std::chrono::seconds(60);
+                    } else {
+                        const bool outage = IsNetworkOutage(GetLastError());
+                        next.health = outage ? LibraryHealth::Offline : LibraryHealth::ReadOnly;
+                        next.message = (outage ? L"NAS 共享库不可用：" : L"NAS 共享库不能写入：") +
+                            error;
+                    }
+                }
+                // Before the first submission can start: remove what an earlier
+                // run of this computer left unfinished.
+                if (next.Online() && connectedId != library.id) {
+                    SweepLibrary(library, config.nodeId, true);
+                    connectedId = library.id;
+                    mirrored.clear();
+                    mirroredRevision = 0;
+                    nextSweep = now + std::chrono::minutes(1);
+                }
+            } else {
+                connectedId.clear();
+                nextNodeRecord = {};
+            }
+            bool changed = false;
+            {
+                std::scoped_lock lock(libraryMutex);
+                libraryProbing = false;
+                // A setting that changed during the probe makes it worthless.
+                if (!libraryWake) {
+                    changed = !(libraryStatus == next);
+                    libraryStatus = next;
+                }
+            }
+            if (changed) {
+                if (next.health == LibraryHealth::Online)
+                    LogInfo("shared library online; free=" +
+                            std::to_string(next.freeBytes >> 20) + " MiB");
+                else if (next.health != LibraryHealth::Disabled)
+                    LogWarning("shared library " + std::string(LibraryHealthName(next.health)) +
+                               ": " + WideToUtf8(next.message));
+                ++jobRevision;
+                Notify();
+            }
+            if (next.Online()) {
+                const SharedLibrary library =
+                    LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+                const auto now = std::chrono::steady_clock::now();
+                const uint64_t revision = jobRevision.load();
+                if (revision != mirroredRevision && now >= nextMirror) {
+                    MirrorJobRecords(library, mirrored);
+                    mirroredRevision = revision;
+                    nextMirror = now + std::chrono::seconds(10);
+                }
+                if (now >= nextSweep) {
+                    SweepLibrary(library, config.nodeId, false);
+                    nextSweep = now + std::chrono::minutes(1);
+                }
+            }
+            std::unique_lock lock(libraryMutex);
+            libraryCv.wait_for(lock, std::chrono::seconds(3), [&] {
+                return libraryWake || stopRequested.load();
+            });
+            libraryWake = false;
+        }
+    }
+
+    // The files a job needs for more rendering, or why they are not usable.
+    // Requires stateMutex; reads the NAS only while it answers.
+    std::wstring ProjectProblem(const RenderJob& job) const {
+        if (job.artifactsPurgedAt.time_since_epoch() !=
+            std::chrono::system_clock::duration::zero())
+            return L"任务工程缓存已经清理";
+        if (job.Library()) {
+            if (owner->GetConfig().sharedLibraryId != job.libraryId ||
+                !owner->GetConfig().UsesLibrary())
+                return L"这个任务在另一个 NAS 共享库里，请先在设置里切换到该共享库";
+            const LibraryStatus status = CurrentLibraryStatus();
+            if (!status.Online()) return status.message;
+        }
+        std::error_code error;
+        if (fs::is_regular_file(ProjectPayloadPath(job), error)) return {};
+        return job.Library() ? L"NAS 共享库里已经没有这个任务的工程文件"
+                             : L"任务工程缓存已经清理";
+    }
+
+    // Applies the result of one library frame. Only this function moves images
+    // into the output folder, and only for the current lease: a computer that
+    // was given up and comes back cannot replace newer images. Returns the
+    // HTTP status for the render node.
+    int CommitLibraryFrame(LibraryFrameResult result, std::wstring& message) {
+        const bool remote = !result.attemptToken.empty();
+        std::string jobId;
+        fs::path outputFolder;
+        std::vector<std::pair<fs::path, fs::path>> files;
+        std::map<std::string, fs::path> artifacts;
+        auto findFrame = [&](RenderJob*& job, FrameTask*& frame) {
+            for (auto& candidate : jobs) {
+                if (!candidate.Library()) continue;
+                auto found = std::find_if(
+                    candidate.frames.begin(), candidate.frames.end(),
+                    [&](const FrameTask& value) { return value.taskId == result.taskId; });
+                if (found == candidate.frames.end()) continue;
+                job = &candidate;
+                frame = &*found;
+                return true;
+            }
+            return false;
+        };
+        const std::string localNodeId = owner->GetConfig().nodeId;
+        auto leaseIsCurrent = [&](const FrameTask& frame) {
+            return IsActiveFrameLease(frame.state) &&
+                frame.assignedPackageId == result.packageId &&
+                (remote ? frame.attemptToken == result.attemptToken
+                        : frame.assignedNodeId == localNodeId);
+        };
+        const bool publish = result.outcome == LibraryOutcome::Completed;
+        {
+            std::scoped_lock lock(stateMutex);
+            RenderJob* job = nullptr;
+            FrameTask* frame = nullptr;
+            if (!findFrame(job, frame)) return 404;
+            // The answer to an earlier delivery can get lost on the way back.
+            if (remote && frame->state == TaskState::Completed &&
+                frame->attemptToken == result.attemptToken)
+                return 200;
+            if (!leaseIsCurrent(*frame) || publishingTasks.contains(result.taskId)) return 409;
+            jobId = job->id;
+            outputFolder = job->outputDirectory;
+            if (publish) {
+                bool primary = false;
+                for (const auto& artifact : result.artifacts) {
+                    const auto destination = ResultDestination(
+                        owner->ProjectStorageDir(), *job, frame->frame, artifact.logicalPath);
+                    if (!destination || artifacts.contains(artifact.logicalPath)) return 422;
+                    primary = primary || artifact.logicalPath == "primary";
+                    artifacts[artifact.logicalPath] = *destination;
+                    files.emplace_back(artifact.source, *destination);
+                }
+                if (!primary) return 422;
+                // Publishing waits for the network without the state lock. The
+                // reservation keeps the frame from being given to somebody else.
+                publishingTasks.insert(result.taskId);
+            }
+        }
+        bool published = false;
+        bool outage = false;
+        std::wstring publishError;
+        if (publish) {
+            auto cancelled = JobCancellation(jobId);
+            const std::string lease = remote ? result.attemptToken : result.packageId;
+            published = PublishLibraryFiles(files, outputFolder, lease, publishError, outage,
+                                            cancelled.get());
+            outage = !published && !cancelled->load() && outage;
+        }
+        std::set<std::string> cancelPackages;
+        {
+            std::scoped_lock lock(stateMutex);
+            publishingTasks.erase(result.taskId);
+            RenderJob* job = nullptr;
+            FrameTask* frame = nullptr;
+            if (!findFrame(job, frame)) return 404;
+            if (!leaseIsCurrent(*frame)) return 409;
+            if (outage) {
+                // Keep the lease: the render node delivers the same files again.
+                message = publishError;
+                return 503;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const std::string node = frame->assignedNodeId;
+            auto requeue = [&](std::chrono::seconds pause) {
+                frame->state = TaskState::Pending;
+                frame->error = result.error;
+                frame->assignedNodeId.clear();
+                frame->assignedNodeName.clear();
+                frame->startedAt = {};
+                frame->endedAt = {};
+                if (pause.count() == 0) return;
+                if (remote) jobPeerBackoff[{job->id, node}] = now + pause;
+                else localLibraryRetryAt[job->id] = now + pause;
+            };
+            auto finish = [&](TaskState state) {
+                frame->state = state;
+                if (result.timing.Valid()) {
+                    frame->startedAt = result.timing.startedAt;
+                    frame->endedAt = result.timing.endedAt;
+                } else {
+                    frame->endedAt = std::chrono::system_clock::now();
+                }
+            };
+            if (publish && !published) {
+                result.error = WideToUtf8(publishError);
+                result.outcome = LibraryOutcome::Failed;
+                result.transient = true;
+            }
+            switch (result.outcome) {
+                case LibraryOutcome::Completed:
+                    finish(TaskState::Completed);
+                    frame->output = artifacts["primary"];
+                    frame->artifacts = artifacts;
+                    frame->error.clear();
+                    break;
+                case LibraryOutcome::Retry:
+                    requeue(std::chrono::seconds(0));
+                    break;
+                case LibraryOutcome::Unavailable:
+                    requeue(std::chrono::seconds(15));
+                    break;
+                case LibraryOutcome::NoAccess:
+                    if (remote) {
+                        rejectedJobPeers.emplace(job->id, node);
+                        requeue(std::chrono::seconds(0));
+                    } else {
+                        finish(TaskState::Failed);
+                        frame->error = result.error;
+                    }
+                    LogWarning("computer cannot render library job; job=" + job->id +
+                               "; node=" + node + "; " + result.error);
+                    break;
+                case LibraryOutcome::Failed:
+                    if (result.transient && frame->dispatchAttempts < 3) {
+                        requeue(std::chrono::seconds(5));
+                    } else {
+                        finish(TaskState::Failed);
+                        frame->error = result.error;
+                    }
+                    break;
+                case LibraryOutcome::Changed:
+                    // Frames of two project versions must not mix: stop here.
+                    for (auto& other : job->frames) {
+                        const bool selected = job->stage != JobStage::Testing ||
+                            std::find(job->testFrames.begin(), job->testFrames.end(),
+                                      other.frame) != job->testFrames.end();
+                        if (!selected || &other == frame ||
+                            (other.state != TaskState::Pending &&
+                             !IsActiveFrameLease(other.state)) ||
+                            publishingTasks.contains(other.taskId))
+                            continue;
+                        other.state = TaskState::Failed;
+                        other.error = result.error;
+                        other.endedAt = std::chrono::system_clock::now();
+                        other.assignedAt = {};
+                        other.assignedPackageId.clear();
+                        other.attemptToken.clear();
+                    }
+                    finish(TaskState::Failed);
+                    frame->error = result.error;
+                    LogError("library job stopped because its files changed; job=" + job->id +
+                             "; " + result.error);
+                    break;
+            }
+            frame->assignedAt = {};
+            frame->assignedPackageId.clear();
+            if (frame->state != TaskState::Completed) frame->attemptToken.clear();
+            RefreshExecutionStageLocked(*job);
+        }
+        PersistJobs(jobId);
+        Notify();
+        if (publish && !published) {
+            message = publishError;
+            return 507;
+        }
+        return 200;
+    }
 
     // Executable discovery scans PATH and Program Files. /health and every
     // discovery beacon need the answer, so it is cached for a few seconds.
@@ -2089,6 +2729,19 @@ struct NodeApp::Impl {
             }
         }
         for (const auto& job : purge) {
+            if (job.Library()) {
+                // Only the project copy goes; finished images are in `outputs`.
+                std::wstring retireError;
+                const Config config = owner->GetConfig();
+                if (config.sharedLibraryId != job.libraryId || !CurrentLibraryStatus().Online())
+                    continue;
+                if (!RetireLibraryJob(LibraryAt(job.libraryRoot, job.libraryId), job.id,
+                                      config.nodeId, retireError)) {
+                    LogWarning("expired library job was not removed; job=" + job.id + "; " +
+                               WideToUtf8(retireError));
+                    continue;
+                }
+            }
             std::error_code removeError;
             const auto managedDirectory = ManagedJobDirectory(
                 owner->ProjectStorageDir(), job.id);
@@ -2101,7 +2754,7 @@ struct NodeApp::Impl {
                 LogWarning("expired job artifacts could not be removed; job=" + job.id);
                 continue;
             }
-            QueueRemoteCleanup(job);
+            if (!job.Library()) QueueRemoteCleanup(job);
             std::scoped_lock lock(stateMutex);
             auto found = std::find_if(jobs.begin(), jobs.end(), [&](const RenderJob& value) {
                 return value.id == job.id;
@@ -2135,6 +2788,16 @@ struct NodeApp::Impl {
         while (!stopRequested.load()) {
             MaintainJobHistory();
             if (workerAssigned.load() == 0) {
+                const fs::path storage = owner->ProjectStorageDir();
+                // In NAS mode the project copies of other computers are of no
+                // use anymore. Give the space on the local disk back.
+                if (owner->GetConfig().UsesLibrary() && !ToNetworkPath(storage) &&
+                    fs::exists(storage / L"cache")) {
+                    std::unique_lock admissionLock(workAdmissionMutex);
+                    std::scoped_lock lock(cacheMutex);
+                    if (workerAssigned.load() == 0 && RemoveTree(storage / L"cache"))
+                        LogInfo("removed local project cache; this computer uses the NAS library");
+                }
                 std::scoped_lock lock(cacheMutex);
                 size_t removed = CleanupExpiredProjectCaches(
                     owner->ProjectStorageDir());
@@ -2185,12 +2848,12 @@ struct NodeApp::Impl {
                         {"assigned_package_id", frame.assignedPackageId},
                         {"dispatch_attempts", frame.dispatchAttempts},
                         {"attempt_token", frame.attemptToken},
-                        {"output", StoredPathText(frame.output, storageRoot)},
+                        {"output", StoredJobPath(job, frame.output, storageRoot)},
                         {"log", StoredPathText(frame.log, storageRoot)},
                         {"artifacts", [&] {
                             json values = json::object();
                             for (const auto& [logical, path] : frame.artifacts)
-                                values[logical] = StoredPathText(path, storageRoot);
+                                values[logical] = StoredJobPath(job, path, storageRoot);
                             return values;
                         }()},
                         {"error", frame.error},
@@ -2198,11 +2861,12 @@ struct NodeApp::Impl {
                         {"ended_at", UnixMilliseconds(frame.endedAt)},
                     });
                 }
-                return {
+                json record = {
                     {"id", job.id}, {"name", job.name}, {"scene_name", job.sceneName},
                     {"source_blend", WideToUtf8(job.sourceProject.wstring())},
-                    {"blend", StoredPathText(job.preparedProject, storageRoot)},
-                    {"project_payload", StoredPathText(ProjectPayloadPath(job), storageRoot)},
+                    {"blend", StoredJobPath(job, job.preparedProject, storageRoot)},
+                    {"project_payload",
+                     StoredJobPath(job, ProjectPayloadPath(job), storageRoot)},
                     {"project_bundle", job.projectBundle},
                     {"project_hash", job.projectHash},
                     {"format", job.outputFormat}, {"extension", job.outputExtension},
@@ -2225,6 +2889,13 @@ struct NodeApp::Impl {
                     {"artifacts_purged_at", UnixMilliseconds(job.artifactsPurgedAt)},
                     {"priority", job.priority},
                 };
+                if (job.Library()) {
+                    record["library_id"] = job.libraryId;
+                    record["library_root"] = WideToUtf8(job.libraryRoot.wstring());
+                    record["output_directory"] =
+                        StoredJobPath(job, job.outputDirectory, storageRoot);
+                }
+                return record;
     }
 
     std::optional<RenderJob> DeserializeJob(const json& row) const {
@@ -2235,10 +2906,21 @@ struct NodeApp::Impl {
                 job.name = row.value("name", "");
                 job.sceneName = row.value("scene_name", job.name);
                 job.sourceProject = Utf8ToWide(row.value("source_blend", ""));
-                job.preparedProject = LoadStoredPath(
-                    row.value("blend", ""), storageRoot);
-                job.projectPayload = LoadStoredPath(
-                    row.value("project_payload", ""), storageRoot);
+                job.libraryId = row.value("library_id", "");
+                if (job.Library()) {
+                    // The library can have another path on this computer now.
+                    const Config config = owner->GetConfig();
+                    job.libraryRoot = config.sharedLibraryId == job.libraryId &&
+                            !config.sharedLibraryPath.empty()
+                        ? config.sharedLibraryPath
+                        : fs::path(Utf8ToWide(row.value("library_root", "")));
+                    job.outputDirectory = LoadJobPath(
+                        job, row.value("output_directory", ""), storageRoot);
+                }
+                job.preparedProject = LoadJobPath(
+                    job, row.value("blend", ""), storageRoot);
+                job.projectPayload = LoadJobPath(
+                    job, row.value("project_payload", ""), storageRoot);
                 job.projectBundle = row.value("project_bundle", false);
                 if (job.projectPayload.empty()) job.projectPayload = job.preparedProject;
                 job.projectHash = row.value("project_hash", "");
@@ -2332,8 +3014,8 @@ struct NodeApp::Impl {
                     frame.assignedPackageId = value.value("assigned_package_id", "");
                     frame.dispatchAttempts = value.value("dispatch_attempts", 0);
                     frame.attemptToken = value.value("attempt_token", "");
-                    frame.output = LoadStoredPath(
-                        value.value("output", ""), storageRoot);
+                    frame.output = LoadJobPath(
+                        job, value.value("output", ""), storageRoot);
                     frame.log = LoadStoredPath(
                         value.value("log", ""), storageRoot);
                     // Keep the object alive for the whole loop: items() only
@@ -2342,7 +3024,7 @@ struct NodeApp::Impl {
                     for (const auto& [logical, path] : artifactRows.items()) {
                         if (logical == "primary" || logical.starts_with("compositor/"))
                             frame.artifacts[logical] =
-                                LoadStoredPath(path.get<std::string>(), storageRoot);
+                                LoadJobPath(job, path.get<std::string>(), storageRoot);
                     }
                     frame.error = value.value("error", "");
                     frame.startedAt = TimeFromUnixMilliseconds(value.value("started_at", int64_t{0}));
@@ -2658,6 +3340,9 @@ struct NodeApp::Impl {
                      {"activity_completed", activity.completedFrames},
                      {"activity_rendering", activity.rendering},
                      {"idle", static_cast<int>(idleSeconds)}};
+            // A computer in NAS mode does not take project copies on its disk.
+            snapshot["project_cache"] = !config.UsesLibrary();
+            AddLibraryCapability(config, CurrentLibraryStatus().Online(), snapshot);
             std::string challenge = request.has_param("challenge")
                 ? request.get_param_value("challenge") : "";
             if (SafeId(challenge) && challenge.size() >= 16 &&
@@ -2694,6 +3379,53 @@ struct NodeApp::Impl {
                                int status = 409) {
             reply(response, json{{"ok", false}, {"error", WideToUtf8(error)}}, status);
         };
+        auto libraryJson = [this](const Config& config) {
+            if (!config.UsesLibrary()) return json::object();
+            const LibraryStatus status = CurrentLibraryStatus();
+            return json{
+                {"path", WideToUtf8(config.sharedLibraryPath.wstring())},
+                {"id", config.sharedLibraryId},
+                {"state", LibraryHealthName(status.health)},
+                {"message", WideToUtf8(status.message)},
+                {"free_bytes", status.freeBytes},
+                {"default_output", WideToUtf8(
+                    (config.defaultOutputPath.empty()
+                         ? LibraryAt(config.sharedLibraryPath, config.sharedLibraryId).OutputsDir()
+                         : config.defaultOutputPath).wstring())},
+            };
+        };
+        server.Post("/v5/local/storage", [=, this](const http::Request& request,
+                                                     http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            if (!body.is_object()) return failure(response, L"请求无效", 422);
+            const std::string mode = body.value("mode", "");
+            const fs::path folder = Utf8ToWide(body.value("folder", ""));
+            std::wstring message;
+            const bool ok = mode == "nas" ? owner->ConfigureLibrary(folder, message)
+                : mode == "local" ? owner->UseLocalStorage(message)
+                : mode == "output" ? owner->SetDefaultOutput(folder, message) : false;
+            if (!ok)
+                return failure(response, message.empty() ? L"未知的存储操作" : message);
+            const Config config = owner->GetConfig();
+            reply(response, {{"ok", true},
+                             {"storage_mode", config.UsesLibrary() ? "nas" : "local"},
+                             {"library", libraryJson(config)}});
+        });
+        // The command line prepares a project in its own process, like the
+        // desktop window; the node only assigns the folder in the library.
+        server.Post("/v5/local/preparation", [=, this](const http::Request& request,
+                                                         http::Response& response) {
+            if (!localControl(request, response)) return;
+            LibraryPreparation preparation;
+            std::wstring error;
+            if (!owner->BeginLibraryPreparation(preparation, error))
+                return failure(response, error);
+            reply(response, {{"ok", true}, {"job_id", preparation.jobId},
+                             {"root", WideToUtf8(preparation.root.wstring())},
+                             {"share", WideToUtf8(preparation.shareRoot.wstring())},
+                             {"work", WideToUtf8(preparation.work.wstring())}});
+        });
         server.Get("/v5/local/status", [=, this](const http::Request& request,
                                                    http::Response& response) {
             if (!localControl(request, response)) return;
@@ -2725,6 +3457,8 @@ struct NodeApp::Impl {
                     {"project_storage", WideToUtf8(owner->ProjectStorageDir().wstring())},
                     {"cpu_model", hardware.cpuModel}, {"gpu_models", hardware.gpuModels},
                     {"assigned", workerAssigned.load()},
+                    {"storage_mode", config.UsesLibrary() ? "nas" : "local"},
+                    {"library", libraryJson(config)},
                 }},
                 {"peers", std::move(peerRows)},
             });
@@ -2758,7 +3492,7 @@ struct NodeApp::Impl {
             // Only a copy inside this node's preflight folder may be moved.
             const auto relative = RelativeManagedPath(
                 owner->ProjectStorageDir() / L"preflight", report.preparedProject);
-            if (!relative) report.preparedCopy = false;
+            if (!relative && !report.library.enabled) report.preparedCopy = false;
             std::wstring error;
             const std::string id = owner->CreatePreparedDraft(
                 body.value("name", ""), report, error);
@@ -2785,7 +3519,8 @@ struct NodeApp::Impl {
                     id, body.value("frame_start", first), body.value("frame_end", last),
                     body.value("frame_step", step),
                     body.value("package_size", size_t{5}),
-                    Utf8ToWide(body.value("test_frames", std::to_string(first))), error);
+                    Utf8ToWide(body.value("test_frames", std::to_string(first))), error,
+                    fs::path(Utf8ToWide(body.value("output", ""))));
             } else if (action == "start") {
                 ok = owner->StartFullRender(id, error);
             } else if (action == "stop") {
@@ -2801,7 +3536,9 @@ struct NodeApp::Impl {
                 return failure(response, L"未知操作：" + Utf8ToWide(action), 422);
             }
             if (!ok) return failure(response, error);
-            reply(response, {{"ok", true}, {"job", JobJson(*owner->FindJob(id), false)}});
+            reply(response, {{"ok", true}, {"job", JobJson(*owner->FindJob(id), false)},
+                             {"notice", WideToUtf8(action == "start"
+                                  ? owner->SourceChangeNotice(id) : std::wstring{})}});
         });
         server.Get("/v1/update/manifest", [&](const http::Request& request,
                                                   http::Response& response) {
@@ -3096,6 +3833,12 @@ struct NodeApp::Impl {
                 response.set_content("compute sharing is disabled", "text/plain");
                 return;
             }
+            if (config.UsesLibrary()) {
+                response.status = 409;
+                response.set_content(
+                    "this computer uses the NAS library and takes no project copies", "text/plain");
+                return;
+            }
             std::string body;
             body.reserve(kProjectUploadChunkBytes);
             bool oversized = false;
@@ -3185,6 +3928,12 @@ struct NodeApp::Impl {
             if (!config.shareEnabled) {
                 response.status = 409;
                 response.set_content("compute sharing is disabled", "text/plain");
+                return;
+            }
+            if (config.UsesLibrary()) {
+                response.status = 409;
+                response.set_content(
+                    "this computer uses the NAS library and takes no project copies", "text/plain");
                 return;
             }
             const std::string hash = request.get_header_value("X-RM-Project");
@@ -3386,6 +4135,12 @@ struct NodeApp::Impl {
                 response.set_content("compute sharing is disabled", "text/plain");
                 return;
             }
+            if (config.UsesLibrary()) {
+                response.status = 409;
+                response.set_content(
+                    "this computer uses the NAS library and takes no project copies", "text/plain");
+                return;
+            }
             std::string packageId = request.get_header_value("X-RM-Package");
             std::string jobId = request.get_header_value("X-RM-Job");
             std::string jobName = HeaderDisplayText(request.get_header_value("X-RM-Job-Name"));
@@ -3515,6 +4270,231 @@ struct NodeApp::Impl {
             response.set_content("accepted frame package", "text/plain");
             LogInfo("accepted package " + packageId + "; frames=" +
                     std::to_string(packageFrameCount));
+        });
+        // ---- company NAS mode: the project stays in the shared library and only
+        // small JSON messages travel between the computers.
+        auto libraryRequest = [this](const http::Request& request, http::Response& response,
+                                     Config& config, json& body) {
+            config = owner->GetConfig();
+            if (config.pairingPending || config.clusterToken.size() < 16 ||
+                !ConstantTimeEqual(request.get_header_value("X-RM-Token"),
+                                   config.clusterToken)) {
+                response.status = 401;
+                return false;
+            }
+            body = json::parse(request.body, nullptr, false);
+            if (body.is_object()) return true;
+            response.status = 422;
+            return false;
+        };
+        auto refuse = [](http::Response& response, int status, const std::wstring& message) {
+            response.status = status;
+            response.set_content(WideToUtf8(message), "text/plain; charset=utf-8");
+        };
+        // Status of a computer that is asked to work for a library job; 0 = ready.
+        auto libraryAdmission = [this](const Config& config, const std::string& libraryId,
+                                       std::wstring& message) {
+            if (!config.shareEnabled) {
+                message = L"该电脑没有开启算力共享";
+                return 409;
+            }
+            if (!config.UsesLibrary() || config.sharedLibraryId != libraryId) {
+                message = L"该电脑没有使用同一个 NAS 共享库";
+                return 412;
+            }
+            const LibraryStatus status = CurrentLibraryStatus();
+            if (!status.Online()) {
+                message = L"该电脑" + status.message;
+                return 503;
+            }
+            return 0;
+        };
+        // Checks once per job that a computer can read the project and every
+        // asset, and that it can write images.
+        server.Post("/v6/library/check", [=, this](const http::Request& request,
+                                                    http::Response& response) {
+            Config config;
+            json body;
+            if (!libraryRequest(request, response, config, body)) return;
+            try {
+                const std::string jobId = body.value("job", "");
+                std::wstring message;
+                if (const int status = libraryAdmission(
+                        config, body.value("library_id", ""), message))
+                    return refuse(response, status, message);
+                if (!SafeId(jobId)) return refuse(response, 422, L"任务 ID 无效");
+                const SharedLibrary library =
+                    LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+                LibraryManifest manifest;
+                AssetVerdict verdict = LoadLibraryManifest(
+                    library, jobId, body.value("manifest", ""), manifest);
+                if (verdict.state == AssetState::Ok)
+                    verdict = VerifyLibraryAssets(library, manifest, &stopRequested);
+                if (verdict.state != AssetState::Ok)
+                    return refuse(response, verdict.state == AssetState::Changed ? 410
+                                      : verdict.state == AssetState::NoAccess ? 412 : 503,
+                                  verdict.message);
+                const fs::path work = library.JobDir(jobId) / L"work";
+                const fs::path probe = work / Utf8ToWide(config.nodeId + ".probe");
+                CreateDirectoryW(work.c_str(), nullptr);
+                File file = File::Create(probe);
+                if (!file || !file.Write("probe")) {
+                    const DWORD code = GetLastError();
+                    return refuse(response, IsNetworkOutage(code) ? 503 : 412,
+                                  L"该电脑不能写入 NAS 共享库：" + DescribeNetworkError(code));
+                }
+                file.Close();
+                DeleteFileW(probe.c_str());
+                response.status = 200;
+                response.set_content("ready", "text/plain");
+            } catch (const std::exception&) {
+                refuse(response, 422, L"请求无效");
+            }
+        });
+        server.Post("/v6/library/package", [=, this](const http::Request& request,
+                                                      http::Response& response) {
+            std::shared_lock admissionLock(workAdmissionMutex);
+            Config config;
+            json body;
+            if (!libraryRequest(request, response, config, body)) return;
+            try {
+                std::wstring message;
+                if (const int status = libraryAdmission(
+                        config, body.value("library_id", ""), message))
+                    return refuse(response, status, message);
+                WorkItem item;
+                item.software = body.value("software", "blender");
+                if (!FindRenderAdapter(item.software))
+                    return refuse(response, 412, L"该电脑不支持渲染软件 " +
+                                      Utf8ToWide(HeaderDisplayText(item.software, 32)));
+                item.packageId = body.value("package", "");
+                item.jobId = body.value("job", "");
+                item.jobName = HeaderDisplayText(body.value("job_name", ""));
+                item.originName = HeaderDisplayText(body.value("origin_name", ""));
+                item.originAddress = request.remote_addr;
+                item.originPort = body.value("origin_port", 0);
+                item.libraryId = config.sharedLibraryId;
+                item.manifestHash = body.value("manifest", "");
+                item.outputFormat = body.value("format", "");
+                item.outputExtension = body.value("extension", "");
+                item.softwareVersion = body.value("version", "");
+                item.renderEngine = body.value("engine", "");
+                item.requiresGpu = body.value("requires_gpu", false);
+                std::set<std::string> taskIds, targetIds;
+                std::set<int> frameNumbers;
+                bool valid = SafeId(item.packageId) && SafeId(item.jobId) &&
+                    SafeSha256(item.manifestHash) && item.originPort >= 1024 &&
+                    item.originPort <= 65535 && !item.outputFormat.empty() &&
+                    !item.softwareVersion.empty() &&
+                    IsSafeOutputExtension(item.outputExtension);
+                const json frames = body.value("frames", json::array());
+                for (const auto& row : frames) {
+                    WorkItem::Frame frame{row.value("task", ""), row.value("frame", -1),
+                                          row.value("attempt", "")};
+                    valid = valid && SafeId(frame.taskId) && SafeId(frame.attemptToken) &&
+                        frame.frame >= kBlenderFrameMin && frame.frame <= kBlenderFrameMax &&
+                        taskIds.insert(frame.taskId).second &&
+                        frameNumbers.insert(frame.frame).second;
+                    item.frames.push_back(std::move(frame));
+                }
+                const json targets = body.value("compositor", json::array());
+                for (const auto& row : targets) {
+                    OutputTarget target;
+                    valid = valid && ParseOutputTargetMetadata(row, target) &&
+                        targetIds.insert(target.id).second;
+                    item.compositorOutputs.push_back(std::move(target));
+                }
+                if (!valid || item.frames.empty() || item.frames.size() > 20 ||
+                    item.compositorOutputs.size() > 128)
+                    return refuse(response, 422, L"任务包无效");
+                if (PackageCancelled(item.packageId))
+                    return refuse(response, 409, L"任务包在接单前已停止");
+                if (!owner->mockRenderer_ &&
+                    !IsComputerIdleForSharedWork(IdleSeconds(), config.idleAfterSeconds))
+                    return refuse(response, 425, L"该电脑正在使用，空闲后接单");
+                int expectedAssigned = 0;
+                if (!workerAssigned.compare_exchange_strong(expectedAssigned, 1))
+                    return refuse(response, 409, L"该电脑正在渲染其他任务");
+                if (item.jobName.empty()) item.jobName = item.jobId;
+                if (item.originName.empty()) item.originName = request.remote_addr;
+                item.taskId = item.frames.front().taskId;
+                item.frame = item.frames.front().frame;
+                item.attemptToken = item.frames.front().attemptToken;
+                item.remote = true;
+                item.frameLogs = true;
+                // Only the control files stay on this computer.
+                item.temporaryTaskDir = owner->ProjectStorageDir() / L"incoming" /
+                    Utf8ToWide(item.packageId);
+                item.outputDir = item.temporaryTaskDir / L"outputs";
+                item.artifactDir = LibraryAt(config.sharedLibraryPath, config.sharedLibraryId)
+                    .JobDir(item.jobId) / L"work" / Utf8ToWide(item.packageId);
+                LogInfo("accepted library package " + item.packageId + "; frames=" +
+                        std::to_string(item.frames.size()));
+                {
+                    std::scoped_lock lock(workMutex);
+                    work.push(std::move(item));
+                }
+                workCv.notify_one();
+                Notify();
+                response.status = 202;
+                response.set_content("accepted", "text/plain");
+            } catch (const std::exception&) {
+                refuse(response, 422, L"任务包无效");
+            }
+        });
+        server.Post("/v6/library/result", [=, this](const http::Request& request,
+                                                     http::Response& response) {
+            Config config;
+            json body;
+            if (!libraryRequest(request, response, config, body)) return;
+            try {
+                LibraryFrameResult result;
+                result.taskId = body.value("task", "");
+                result.packageId = body.value("package", "");
+                result.attemptToken = body.value("attempt", "");
+                const auto outcome = ParseLibraryOutcome(body.value("outcome", ""));
+                if (!SafeId(result.taskId) || !SafeId(result.packageId) ||
+                    !SafeId(result.attemptToken) || !outcome)
+                    return refuse(response, 422, L"结果无效");
+                result.outcome = *outcome;
+                result.error = HeaderDisplayText(body.value("error", ""), 4096);
+                result.transient = body.value("transient", false);
+                const int64_t started = body.value("started_at", int64_t{0});
+                const int64_t ended = body.value("ended_at", int64_t{0});
+                if (started > 0 && ended >= started) {
+                    result.timing.startedAt = TimeFromUnixMilliseconds(started);
+                    result.timing.endedAt = TimeFromUnixMilliseconds(ended);
+                }
+                // Images may only come from the work folder of this package.
+                fs::path jobDirectory;
+                {
+                    std::scoped_lock lock(stateMutex);
+                    for (const auto& job : jobs)
+                        if (job.Library() && result.taskId.starts_with(job.id + "-"))
+                            jobDirectory = LibraryAt(job.libraryRoot, job.libraryId)
+                                .JobDir(job.id);
+                }
+                const std::string prefix = "work/" + result.packageId + "/";
+                const json artifacts = body.value("artifacts", json::array());
+                for (const auto& row : artifacts) {
+                    const std::string file = row.value("file", "");
+                    if (jobDirectory.empty() || !file.starts_with(prefix) ||
+                        !IsSafeRelativePath(file))
+                        return refuse(response, 422, L"结果文件位置无效");
+                    result.artifacts.push_back(
+                        {row.value("logical", ""), jobDirectory / fs::path(Utf8ToWide(file))});
+                }
+                std::wstring message;
+                const int status = CommitLibraryFrame(std::move(result), message);
+                if (status == 200) {
+                    response.status = 200;
+                    response.set_content("received", "text/plain");
+                } else {
+                    refuse(response, status, message);
+                }
+            } catch (const std::exception&) {
+                refuse(response, 422, L"结果无效");
+            }
         });
         server.Get("/v1/prove", [&](const http::Request& request,
                                      http::Response& response) {
@@ -4022,6 +5002,8 @@ struct NodeApp::Impl {
         peer.nodeId = nodeId;
         peer.protocolVersion = health.value("protocol", 1);
         peer.supportsProjectCache = health.value("project_cache", false);
+        // The direct status proof covers every field of the snapshot.
+        ReadLibraryCapability(config, health, remoteProtocol >= kDirectStatusProtocol, peer);
         peer.supportsFramePackages = health.value("frame_packages", false);
         peer.supportsResultBundles = health.value("result_bundles", false);
         peer.supportsPackageCancellation = health.value("package_cancel", false);
@@ -4102,6 +5084,7 @@ struct NodeApp::Impl {
             refreshed.protocolVersion = health.value("protocol", route.protocolVersion);
             refreshed.appVersion = HeaderDisplayText(health.value("app_version", ""), 32);
             refreshed.supportsProjectCache = health.value("project_cache", false);
+            ReadLibraryCapability(config, health, true, refreshed);
             refreshed.supportsFramePackages = health.value("frame_packages", false);
             refreshed.supportsResultBundles = health.value("result_bundles", false);
             refreshed.supportsPackageCancellation = health.value("package_cancel", false);
@@ -4397,6 +5380,16 @@ struct NodeApp::Impl {
                         {"activity_rendering", activity.rendering},
                         {"idle", static_cast<int>(idleSeconds)},
                     };
+                    messageV7["project_cache"] = !config.UsesLibrary();
+                    const bool libraryReady = CurrentLibraryStatus().Online();
+                    auto announceLibrary = [&](json& message) {
+                        if (!config.UsesLibrary()) return;
+                        AddLibraryCapability(config, libraryReady, message);
+                        message["library_proof"] = LibraryCapabilityProof(
+                            config, config.nodeId, message.value("nonce", ""),
+                            kLibraryProtocol, config.sharedLibraryId, libraryReady);
+                    };
+                    announceLibrary(messageV7);
                     messageV7["signature"] = DiscoverySignature(config, messageV7);
                     payloads.push_back(messageV7.dump());
                     // Protocol 11 nodes reject a higher protocol number before
@@ -4410,6 +5403,7 @@ struct NodeApp::Impl {
                     messageV11.erase("idle_ready");
                     messageV11.erase("frame_start");
                     messageV11.erase("signature");
+                    announceLibrary(messageV11);
                     messageV11["signature"] = DiscoverySignature(config, messageV11);
                     payloads.push_back(messageV11.dump());
                 }
@@ -4555,6 +5549,7 @@ struct NodeApp::Impl {
                 Peer peer;
                 peer.protocolVersion = protocol;
                 peer.supportsProjectCache = message.value("project_cache", false);
+                ReadLibraryCapability(config, message, false, peer);
                 peer.supportsFramePackages = message.value("frame_packages", false);
                 peer.supportsResultBundles = message.value("result_bundles", false);
                 peer.supportsPackageCancellation = message.value("package_cancel", false);
@@ -4657,6 +5652,7 @@ struct NodeApp::Impl {
             auto backoff = jobPeerBackoff.find({jobId, peer.nodeId});
             if (!jobId.empty() && backoff != jobPeerBackoff.end() && now < backoff->second)
                 continue;
+            if (targetJob && targetJob->Library() && !PeerAcceptsJob(*targetJob, peer)) continue;
             if (targetJob && !targetJob->projectTransfers.empty()) {
                 auto participant = std::find_if(
                     targetJob->projectTransfers.begin(), targetJob->projectTransfers.end(),
@@ -4746,6 +5742,88 @@ struct NodeApp::Impl {
             std::to_string(kOwnershipProofAttempts) + " attempts (" +
             lastFailure + ")";
         return false;
+    }
+
+    // Asks a computer whether it can open the project and all assets directly
+    // from the shared library. Nothing is copied.
+    bool CheckLibraryAccess(const Peer& peer, const Config& config, const RenderJob& job,
+                            std::string& error, std::atomic<bool>* jobCancelled) {
+        const json body = {{"library_id", job.libraryId}, {"job", job.id},
+                           {"manifest", job.projectHash}};
+        const auto result = PostBytes(
+            peer.address, peer.httpPort, "/v6/library/check",
+            {{"X-RM-Token", config.clusterToken}}, body.dump(), &stopRequested, jobCancelled,
+            300);
+        if (!result) {
+            error = "retry: " + WideToUtf8(L"无法连接该电脑：") + http::to_string(result.error());
+            return false;
+        }
+        if (result->status == 200) return true;
+        error = (result->status >= 500 || result->status == 409 ? "retry: " : "permanent: ") +
+            (result->status == 404 ? WideToUtf8(L"该电脑的 RenderMesh 不支持 NAS 模式")
+             : result->body.empty() ? "HTTP " + std::to_string(result->status) : result->body);
+        return false;
+    }
+
+    bool DispatchLibraryPackage(
+        const Peer& peer, const RenderJob& job, const std::vector<FrameTask>& frames,
+        const std::vector<std::string>& attemptTokens, const std::string& packageId,
+        std::string& error, std::atomic<bool>* jobCancelled) {
+        const Config config = owner->GetConfig();
+        if (!PeerAcceptsJob(job, peer)) {
+            error = "permanent: " + WideToUtf8(L"该电脑没有使用同一个 NAS 共享库");
+            return false;
+        }
+        if (CancellationRequested(&stopRequested, jobCancelled)) {
+            error = "job was stopped";
+            return false;
+        }
+        if (!VerifyRemotePeer(peer, config, error)) return false;
+        // Participants were checked when the job was created or edited. A
+        // computer that joined later is checked with its first package.
+        const bool checked = std::any_of(
+            job.projectTransfers.begin(), job.projectTransfers.end(),
+            [&](const ProjectTransfer& transfer) {
+                return transfer.nodeId == peer.nodeId &&
+                    transfer.state == ProjectTransferState::Completed;
+            });
+        if (!checked && !CheckLibraryAccess(peer, config, job, error, jobCancelled))
+            return false;
+        json frameRows = json::array(), compositor = json::array();
+        for (size_t index = 0; index < frames.size(); ++index)
+            frameRows.push_back({{"task", frames[index].taskId}, {"frame", frames[index].frame},
+                                 {"attempt", attemptTokens[index]}});
+        for (OutputTarget target : job.compositorOutputs) {
+            target.filePattern = ResolveBlendNameToken(target.filePattern, job);
+            compositor.push_back(OutputTargetLocatorMetadata(target));
+        }
+        const json body = {
+            {"library_id", job.libraryId}, {"manifest", job.projectHash},
+            {"package", packageId}, {"job", job.id}, {"job_name", job.name},
+            {"origin_name", config.nodeName}, {"origin_port", config.httpPort},
+            {"software", job.software}, {"version", job.softwareVersion},
+            {"engine", job.renderEngine}, {"requires_gpu", job.requiresGpu},
+            {"format", job.outputFormat}, {"extension", job.outputExtension},
+            {"frames", std::move(frameRows)}, {"compositor", std::move(compositor)},
+        };
+        const auto result = PostBytes(
+            peer.address, peer.httpPort, "/v6/library/package",
+            {{"X-RM-Token", config.clusterToken}}, body.dump(), &stopRequested, jobCancelled,
+            10);
+        if (!result) {
+            error = "retry: package dispatch network error: " + http::to_string(result.error());
+            return false;
+        }
+        if (result->status != 202) {
+            const bool transient = result->status >= 500 || result->status == 409 ||
+                result->status == 425;
+            error = (transient ? "retry: " : "permanent: ") +
+                (result->body.empty() ? "worker rejected package" : result->body);
+            return false;
+        }
+        LogInfo("dispatched library package " + packageId + "; frames=" +
+                std::to_string(frames.size()) + "; node=" + peer.nodeId);
+        return true;
     }
 
     bool EnsureRemoteProjectCache(
@@ -4945,11 +6023,15 @@ struct NodeApp::Impl {
                         auto peer = peers.find(transfer.nodeId);
                         if (peer == peers.end() || now - peer->second.lastSeen > kPeerTimeout ||
                             !peer->second.trusted || !peer->second.shareEnabled ||
-                            !peer->second.rendererReady) {
+                            !peer->second.rendererReady ||
+                            (job.Library() && !PeerAcceptsJob(job, peer->second))) {
                             transfer.state = ProjectTransferState::Offline;
-                            transfer.error = peer != peers.end() && !peer->second.rendererReady
-                                ? "节点未检测到 Blender"
-                                : "节点离线或未开启共享";
+                            transfer.error = peer == peers.end()
+                                ? "节点离线或未开启共享"
+                                : !peer->second.rendererReady ? "节点未检测到 Blender"
+                                : job.Library() && peer->second.shareEnabled
+                                    ? "该电脑没有连接到同一个 NAS 共享库"
+                                    : "节点离线或未开启共享";
                             RefreshUploadStageLocked(job);
                             uploadStateChanged = true;
                             continue;
@@ -4992,7 +6074,10 @@ struct NodeApp::Impl {
                     lastProgressPublish = now;
                 }
             };
-            bool uploaded = peerCopy.supportsResumableProjectUpload
+            bool uploaded = jobCopy.Library()
+                ? CheckLibraryAccess(peerCopy, owner->GetConfig(), jobCopy, uploadError,
+                                     jobCancelled.get())
+                : peerCopy.supportsResumableProjectUpload
                 ? UploadProjectResumable(peerCopy, owner->GetConfig(), jobCopy, progress,
                                          uploadError, jobCancelled.get())
                 : EnsureRemoteProjectCache(peerCopy, owner->GetConfig(), jobCopy,
@@ -5025,7 +6110,9 @@ struct NodeApp::Impl {
                         } else {
                             transfer->state = ProjectTransferState::Failed;
                             transfer->error = uploadError.starts_with("retry: ")
-                                ? uploadError.substr(7) : uploadError;
+                                ? uploadError.substr(7)
+                                : uploadError.starts_with("permanent: ")
+                                    ? uploadError.substr(11) : uploadError;
                         }
                     }
                     RefreshUploadStageLocked(*job);
@@ -5041,6 +6128,9 @@ struct NodeApp::Impl {
         const Peer& peer, const RenderJob& job, const std::vector<FrameTask>& frames,
         const std::vector<std::string>& attemptTokens, const std::string& packageId,
         std::string& error, std::atomic<bool>* jobCancelled) {
+        if (job.Library())
+            return DispatchLibraryPackage(peer, job, frames, attemptTokens, packageId, error,
+                                          jobCancelled);
         if (!peer.supportsFramePackages || !peer.supportsProjectCache || frames.empty() ||
             frames.size() > std::clamp(peer.maxPackageFrames, size_t{1}, size_t{20}) ||
             frames.size() != attemptTokens.size()) {
@@ -5129,7 +6219,8 @@ struct NodeApp::Impl {
             for (auto& frame : job.frames) {
                 if (!IsActiveFrameLease(frame.state) ||
                     frame.assignedAt == std::chrono::steady_clock::time_point{} ||
-                    nowSteady - frame.assignedAt < assignmentGrace)
+                    nowSteady - frame.assignedAt < assignmentGrace ||
+                    publishingTasks.contains(frame.taskId))
                     continue;
                 auto peer = peers.find(frame.assignedNodeId);
                 bool peerGone = peer == peers.end() || nowSteady - peer->second.lastSeen > kPeerTimeout;
@@ -5168,6 +6259,10 @@ struct NodeApp::Impl {
             RenderJob jobCopy;
             std::vector<FrameTask> frameCopies;
             bool found = false;
+            // Library jobs wait while the NAS is away; they never continue on a
+            // local disk. Their frames stay pending and start again by themselves.
+            const std::string usableLibrary = CurrentLibraryStatus().Online()
+                ? owner->GetConfig().sharedLibraryId : std::string{};
             std::unique_lock stageGate(jobStageGateMutex);
             {
                 std::scoped_lock lock(stateMutex);
@@ -5176,6 +6271,7 @@ struct NodeApp::Impl {
                     if (jobs[j].stage != JobStage::Rendering &&
                         jobs[j].stage != JobStage::Testing)
                         continue;
+                    if (jobs[j].Library() && jobs[j].libraryId != usableLibrary) continue;
                     const bool pending = std::any_of(
                         jobs[j].frames.begin(), jobs[j].frames.end(),
                         [&](const FrameTask& frame) {
@@ -5386,7 +6482,14 @@ struct NodeApp::Impl {
                 Sleep(250);
             }
             int expectedAssigned = 0;
-            if (!handled && !jobCancelled->load() &&
+            bool localPause = false;
+            if (jobCopy.Library()) {
+                std::scoped_lock lock(stateMutex);
+                const auto retry = localLibraryRetryAt.find(jobCopy.id);
+                localPause = retry != localLibraryRetryAt.end() &&
+                    std::chrono::steady_clock::now() < retry->second;
+            }
+            if (!handled && !localPause && !jobCancelled->load() &&
                 workerAssigned.compare_exchange_strong(expectedAssigned, 1)) {
                 WorkItem item;
                 item.taskId = frameCopies.front().taskId;
@@ -5409,6 +6512,12 @@ struct NodeApp::Impl {
                 item.softwareExecutable = jobCopy.softwareExecutable;
                 item.requiresGpu = jobCopy.requiresGpu;
                 item.compositorOutputs = jobCopy.compositorOutputs;
+                if (jobCopy.Library()) {
+                    item.libraryId = jobCopy.libraryId;
+                    item.manifestHash = jobCopy.projectHash;
+                    item.artifactDir = LibraryAt(jobCopy.libraryRoot, jobCopy.libraryId)
+                        .JobDir(jobCopy.id) / L"work" / Utf8ToWide(item.packageId);
+                }
                 for (auto& target : item.compositorOutputs)
                     target.filePattern = ResolveBlendNameToken(target.filePattern, jobCopy);
                 std::error_code markerError;
@@ -5430,6 +6539,7 @@ struct NodeApp::Impl {
                         frame.assignedPackageId = item.packageId;
                         frame.assignedAt = {};
                         frame.attemptToken.clear();
+                        if (jobs[jobIndex].Library()) ++frame.dispatchAttempts;
                         frame.log = FrameLogDestination(
                             owner->ProjectStorageDir(), jobs[jobIndex].id, frame.frame);
                         frame.startedAt = {};
@@ -5583,6 +6693,394 @@ struct NodeApp::Impl {
             "\n";
     }
 
+    void MarkLocalFrameStarted(const WorkItem& item, const std::string& taskId,
+                               std::chrono::system_clock::time_point startedAt) {
+        bool changed = false;
+        {
+            std::scoped_lock lock(stateMutex);
+            auto job = std::find_if(jobs.begin(), jobs.end(), [&](const RenderJob& value) {
+                return value.id == item.jobId;
+            });
+            if (job == jobs.end()) return;
+            auto frame = std::find_if(job->frames.begin(), job->frames.end(),
+                [&](const FrameTask& value) { return value.taskId == taskId; });
+            if (frame != job->frames.end() && frame->assignedPackageId == item.packageId &&
+                IsActiveFrameLease(frame->state)) {
+                changed = frame->state != TaskState::Rendering ||
+                    frame->startedAt.time_since_epoch() ==
+                        std::chrono::system_clock::duration::zero();
+                frame->state = TaskState::Rendering;
+                if (frame->startedAt.time_since_epoch() ==
+                    std::chrono::system_clock::duration::zero())
+                    frame->startedAt = startedAt;
+                frame->endedAt = {};
+            }
+        }
+        if (changed) {
+            PersistJobs(item.jobId);
+            Notify();
+        }
+    }
+
+    void StoreLocalFrameLog(const WorkItem& item, const std::string& taskId, int frameNumber,
+                            const fs::path& source) {
+        const fs::path destination = FrameLogDestination(
+            owner->ProjectStorageDir(), item.jobId, frameNumber);
+        std::wstring logError;
+        const std::string logContents = ReadFileText(source);
+        if (!logContents.empty() && WriteDurableFile(destination, logContents, logError)) {
+            std::scoped_lock lock(stateMutex);
+            auto job = std::find_if(jobs.begin(), jobs.end(), [&](const RenderJob& value) {
+                return value.id == item.jobId;
+            });
+            if (job == jobs.end()) return;
+            auto frame = std::find_if(job->frames.begin(), job->frames.end(),
+                [&](const FrameTask& value) { return value.taskId == taskId; });
+            if (frame != job->frames.end()) frame->log = destination;
+        }
+        Notify();
+    }
+
+    void RecordContribution(ContributionRecord record) {
+        {
+            std::scoped_lock lock(stateMutex);
+            contributions.push_back(std::move(record));
+            if (contributions.size() > 5000)
+                contributions.erase(contributions.begin(),
+                                    contributions.begin() +
+                                        static_cast<ptrdiff_t>(contributions.size() - 5000));
+        }
+        PersistContributions();
+    }
+
+    // Reports one frame of a library package. The images are already on the
+    // NAS; the origin only receives their names and moves them.
+    bool DeliverLibraryFrame(const WorkItem& item, LibraryFrameResult result) {
+        std::wstring message;
+        // While the NAS is away the finished image waits in the work folder.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+        if (!item.remote) {
+            for (;;) {
+                const int status = CommitLibraryFrame(result, message);
+                if (status != 503) return status == 200;
+                if (stopRequested.load() || std::chrono::steady_clock::now() >= deadline) break;
+                for (int step = 0; step < 30 && !stopRequested.load(); ++step) Sleep(100);
+            }
+            result.outcome = LibraryOutcome::Unavailable;
+            result.error = WideToUtf8(message);
+            result.artifacts.clear();
+            CommitLibraryFrame(std::move(result), message);
+            return false;
+        }
+        const Config config = owner->GetConfig();
+        json artifacts = json::array();
+        const fs::path jobDirectory = item.artifactDir.parent_path().parent_path();
+        for (const auto& artifact : result.artifacts) {
+            const fs::path relative = artifact.source.lexically_relative(jobDirectory);
+            artifacts.push_back({{"logical", artifact.logicalPath},
+                                 {"file", WideToUtf8(relative.generic_wstring())}});
+        }
+        const json body = {
+            {"task", result.taskId}, {"package", result.packageId},
+            {"attempt", result.attemptToken}, {"outcome", LibraryOutcomeName(result.outcome)},
+            {"error", result.error}, {"transient", result.transient},
+            {"started_at", UnixMilliseconds(result.timing.startedAt)},
+            {"ended_at", UnixMilliseconds(result.timing.endedAt)},
+            {"artifacts", std::move(artifacts)},
+        };
+        // The origin answers 503 while it cannot reach the NAS.
+        for (int attempt = 0; !stopRequested.load(); ++attempt) {
+            const auto response = PostBytes(
+                item.originAddress, item.originPort, "/v6/library/result",
+                {{"X-RM-Token", config.clusterToken}}, body.dump(), &stopRequested, nullptr, 120);
+            if (response && response->status == 200) return true;
+            if (response && (response->status < 500 || response->status == 507)) {
+                LogWarning("library result was refused; task=" + result.taskId + "; HTTP " +
+                           std::to_string(response->status) + " " + response->body);
+                return false;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            for (int step = 0; step < std::min(50, 10 * (attempt + 1)) &&
+                 !stopRequested.load(); ++step)
+                Sleep(100);
+        }
+        LogWarning("library result could not be delivered; task=" + result.taskId);
+        return false;
+    }
+
+    // Renders one package of a library job. Blender opens the project from the
+    // NAS and writes images to work/<package>/ in the job folder; this computer
+    // keeps only the script, the progress file and the log.
+    void RunLibraryPackage(const WorkItem& item) {
+        const auto packageStartedAt = std::chrono::system_clock::now();
+        const Config config = owner->GetConfig();
+        Config renderConfig = config;
+        if (!item.remote && !item.softwareExecutable.empty())
+            renderConfig.blenderPath = item.softwareExecutable;
+        const SharedLibrary library =
+            LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+        auto abortBeforeFirstFrame = item.remote
+            ? PackageAbortSignal(item.packageId) : std::shared_ptr<std::atomic<bool>>{};
+        LibraryManifest manifest;
+        // Outcome of every frame that has no result of its own.
+        LibraryOutcome rest = LibraryOutcome::Failed;
+        std::wstring restError;
+        bool transient = false;
+        std::set<int> startedFrames, finishedFrames, reportedFrames;
+        std::vector<int> deliveredFrames;
+        std::map<int, std::chrono::steady_clock::time_point> lastLogSentAt;
+        auto lastVerifiedAt = std::chrono::steady_clock::now();
+        auto verify = [&] {
+            const AssetVerdict verdict = VerifyLibraryAssets(library, manifest, &stopRequested);
+            lastVerifiedAt = std::chrono::steady_clock::now();
+            return verdict;
+        };
+        auto packaged = [&](int number) {
+            return std::find_if(item.frames.begin(), item.frames.end(),
+                                [&](const WorkItem::Frame& value) { return value.frame == number; });
+        };
+        auto deliver = [&](const WorkItem::Frame& frame, LibraryOutcome outcome,
+                           const std::wstring& error, std::vector<RenderArtifact> artifacts,
+                           const FrameRenderTiming& timing) {
+            LibraryFrameResult result;
+            result.taskId = frame.taskId;
+            result.packageId = item.packageId;
+            result.attemptToken = frame.attemptToken;
+            result.outcome = outcome;
+            result.error = WideToUtf8(error);
+            result.transient = transient;
+            result.artifacts = std::move(artifacts);
+            result.timing = timing;
+            reportedFrames.insert(frame.frame);
+            const bool delivered = DeliverLibraryFrame(item, std::move(result));
+            if (delivered && outcome == LibraryOutcome::Completed)
+                deliveredFrames.push_back(frame.frame);
+            return delivered;
+        };
+        auto frameStarted = [&](int number, std::chrono::system_clock::time_point startedAt) {
+            const auto frame = packaged(number);
+            if (frame == item.frames.end() || !startedFrames.insert(number).second) return;
+            {
+                std::scoped_lock lock(currentTaskMutex);
+                currentPackageHasStartedFrame = true;
+                currentRenderingFrame = number;
+                currentActivity.rendering = true;
+            }
+            Notify();
+            if (item.remote) SendRemoteFrameStarted(item, *frame, startedAt);
+            else MarkLocalFrameStarted(item, frame->taskId, startedAt);
+        };
+        auto frameLog = [&](int number, const fs::path& source, bool complete) {
+            const auto frame = packaged(number);
+            if (frame == item.frames.end()) return;
+            const auto now = std::chrono::steady_clock::now();
+            const auto previous = lastLogSentAt.find(number);
+            if (!complete && previous != lastLogSentAt.end() &&
+                now - previous->second < std::chrono::seconds(1))
+                return;
+            lastLogSentAt[number] = now;
+            if (item.remote) SendRemoteFrameLog(item, *frame, source, complete);
+            else StoreLocalFrameLog(item, frame->taskId, number, source);
+        };
+        auto frameCompleted = [&](int number, const std::vector<RenderArtifact>& artifacts,
+                                  const FrameRenderTiming& timing) {
+            const auto frame = packaged(number);
+            if (frame == item.frames.end() || !finishedFrames.insert(number).second) return;
+            {
+                std::scoped_lock lock(currentTaskMutex);
+                currentActivity.completedFrames = finishedFrames.size();
+                if (currentRenderingFrame == number) {
+                    currentRenderingFrame.reset();
+                    currentActivity.rendering = false;
+                }
+            }
+            Notify();
+            // Somebody can save an asset while Blender renders. The last frame
+            // of a package is always checked, long packages also in between.
+            AssetVerdict verdict;
+            if (finishedFrames.size() == item.frames.size() ||
+                std::chrono::steady_clock::now() - lastVerifiedAt > std::chrono::seconds(30))
+                verdict = verify();
+            if (verdict.state == AssetState::Changed || verdict.state == AssetState::NoAccess) {
+                rest = OutcomeForAssets(verdict.state);
+                restError = verdict.message;
+                WriteFileText(item.outputDir / L"stop-after-current", "stop");
+                deliver(*frame, rest, restError, {}, timing);
+                return;
+            }
+            // A NAS that is away now is handled by the delivery, which waits.
+            if (deliver(*frame, LibraryOutcome::Completed, {}, artifacts, timing))
+                LogInfo("library frame published; package=" + item.packageId + "; frame=" +
+                        std::to_string(number));
+        };
+
+        const LibraryStatus status = CurrentLibraryStatus();
+        AssetVerdict verdict;
+        if (item.remote && PackageCancelled(item.packageId)) {
+            rest = LibraryOutcome::Retry;
+            restError = L"任务包已由提交方停止";
+        } else if (!owner->mockRenderer_ && item.remote &&
+                   !IsComputerIdleForSharedWork(IdleSeconds(), renderConfig.idleAfterSeconds)) {
+            rest = LibraryOutcome::Retry;
+            restError = L"电脑恢复使用后已停止，将在空闲时重新分配";
+        } else if (library.id != item.libraryId || !config.UsesLibrary()) {
+            rest = LibraryOutcome::NoAccess;
+            restError = L"本机没有使用这个任务的 NAS 共享库";
+        } else if (!status.Online()) {
+            rest = LibraryOutcome::Unavailable;
+            restError = status.message;
+        } else if ((verdict = LoadLibraryManifest(library, item.jobId, item.manifestHash,
+                                                  manifest)).state != AssetState::Ok ||
+                   (verdict = verify()).state != AssetState::Ok) {
+            rest = OutcomeForAssets(verdict.state);
+            restError = verdict.message;
+        } else {
+            std::error_code folderError;
+            fs::create_directories(item.outputDir, folderError);
+            // The job folder exists; do not rebuild it when the NAS went away.
+            CreateDirectoryW(item.artifactDir.parent_path().c_str(), nullptr);
+            CreateDirectoryW(item.artifactDir.c_str(), nullptr);
+            RenderPackageResult result;
+            std::atomic<bool> finishCurrentThenStop = false;
+            bool rendered = false;
+#ifdef RM_DEV_TOOLS
+            if (owner->mockRenderer_) {
+                rendered = true;
+                const std::string project = ReadFileText(
+                    ResolveLibraryReference(library, manifest.project));
+                for (const auto& frame : item.frames) {
+                    if (item.remote && PackageCancelled(item.packageId)) {
+                        finishCurrentThenStop = true;
+                        break;
+                    }
+                    if (fs::is_regular_file(item.outputDir / L"stop-after-current")) break;
+                    FrameRenderTiming timing;
+                    timing.startedAt = std::chrono::system_clock::now();
+                    frameStarted(frame.frame, timing.startedAt);
+                    Sleep(150);
+                    std::vector<RenderArtifact> artifacts;
+                    const fs::path image = item.artifactDir /
+                        (std::to_wstring(frame.frame) + L".png");
+                    WriteFileText(image, project + " frame " + std::to_string(frame.frame));
+                    artifacts.push_back({"primary", image});
+                    for (const auto& target : item.compositorOutputs) {
+                        const fs::path pass = item.artifactDir /
+                            Utf8ToWide(target.id + "-" + std::to_string(frame.frame) + ".exr");
+                        WriteFileText(pass, "pass");
+                        artifacts.push_back({"compositor/" + target.id + "/pass_" +
+                                                 std::to_string(frame.frame) + ".exr", pass});
+                    }
+                    const fs::path log = item.outputDir / L"mock.log";
+                    WriteFileText(log, "mock library frame\n");
+                    timing.endedAt = std::chrono::system_clock::now();
+                    result.completed[frame.frame] = artifacts;
+                    frameLog(frame.frame, log, true);
+                    frameCompleted(frame.frame, artifacts, timing);
+                }
+            } else
+#endif  // RM_DEV_TOOLS
+            if (const RenderAdapter* adapter = FindRenderAdapter(item.software); !adapter) {
+                result.error = L"本机不支持该渲染软件：" + Utf8ToWide(item.software);
+            } else {
+                RenderPackageRequest request;
+                request.config = renderConfig;
+                request.project = ResolveLibraryReference(library, manifest.project);
+                request.outputDir = item.outputDir;
+                request.artifactDir = item.artifactDir;
+                request.requiredVersion = item.softwareVersion;
+                request.knownMissing = manifest.knownMissing;
+                for (const auto& frame : item.frames) request.frames.push_back(frame.frame);
+                request.outputFormat = item.outputFormat;
+                request.outputExtension = item.outputExtension;
+                request.outputs = item.compositorOutputs;
+                request.stopAfterCurrentOnActivity = item.remote;
+                request.stop = &stopRequested;
+                request.finishCurrentThenStop = &finishCurrentThenStop;
+                request.abortBeforeFirstFrame = abortBeforeFirstFrame.get();
+                request.frameStarted = frameStarted;
+                request.frameCompleted = frameCompleted;
+                request.frameLogUpdated = frameLog;
+                rendered = adapter->RenderPackage(request, result);
+            }
+            if (rest == LibraryOutcome::Failed && reportedFrames.size() < item.frames.size()) {
+                restError = result.error;
+                if (stopRequested.load() || finishCurrentThenStop.load()) {
+                    rest = LibraryOutcome::Retry;
+                } else if (!rendered) {
+                    ClassifyLibraryFailure(library, manifest, result.error, rest, restError,
+                                           transient);
+                }
+            }
+        }
+        for (const auto& frame : item.frames)
+            if (!reportedFrames.contains(frame.frame))
+                deliver(frame, rest, restError, {}, {});
+        if (!RemoveTree(item.artifactDir))
+            LogWarning("library work folder is removed with its job later; package=" +
+                       item.packageId);
+        std::error_code ignored;
+        fs::remove_all(item.remote ? item.temporaryTaskDir : item.outputDir, ignored);
+        if (deliveredFrames.size() == item.frames.size())
+            LogInfo("library package completed; package=" + item.packageId);
+        else
+            LogWarning("library package ended early; package=" + item.packageId + "; outcome=" +
+                       LibraryOutcomeName(rest) + "; " + WideToUtf8(restError));
+        if (!item.remote) return;
+        ContributionRecord record;
+        record.packageId = item.packageId;
+        record.jobId = item.jobId;
+        record.jobName = item.jobName;
+        record.originName = item.originName;
+        record.originAddress = item.originAddress + ":" + std::to_string(item.originPort);
+        for (const auto& frame : item.frames) record.frames.push_back(frame.frame);
+        record.completedFrames = std::move(deliveredFrames);
+        record.state = record.completedFrames.size() == record.frames.size() ? "completed"
+            : rest == LibraryOutcome::Retry ? "stopped"
+            : record.completedFrames.empty() ? "failed" : "partial";
+        record.error = record.state == "completed" ? "" : WideToUtf8(restError);
+        record.startedAt = packageStartedAt;
+        record.endedAt = std::chrono::system_clock::now();
+        RecordContribution(std::move(record));
+        ForgetCancelledPackage(item.packageId);
+    }
+
+    // Decides whether a failed Blender run is the fault of the project, of this
+    // computer or of the network.
+    void ClassifyLibraryFailure(const SharedLibrary& library, const LibraryManifest& manifest,
+                                const std::wstring& blenderError, LibraryOutcome& outcome,
+                                std::wstring& message, bool& transient) {
+        const size_t version = blenderError.find(L"RENDERMESH_VERSION ");
+        if (version != std::wstring::npos) {
+            const std::wstring values = blenderError.substr(
+                version + 19, blenderError.find_first_of(L"\r\n", version) - version - 19);
+            const size_t space = values.find(L' ');
+            outcome = LibraryOutcome::NoAccess;
+            message = L"Blender 版本不一致：工程需要 " + values.substr(0, space) + L"，本机是 " +
+                (space == std::wstring::npos ? L"未知" : values.substr(space + 1));
+            return;
+        }
+        const LibraryStatus status = ProbeLibrary(library);
+        if (!status.Online()) {
+            outcome = LibraryOutcome::Unavailable;
+            message = status.message;
+            return;
+        }
+        const AssetVerdict verdict = VerifyLibraryAssets(library, manifest, &stopRequested);
+        if (verdict.state != AssetState::Ok) {
+            outcome = OutcomeForAssets(verdict.state);
+            message = verdict.message;
+            return;
+        }
+        const size_t unreadable = blenderError.find(L"RENDERMESH_UNREADABLE ");
+        if (unreadable != std::wstring::npos) {
+            outcome = LibraryOutcome::NoAccess;
+            message = L"本机读不到工程需要的素材，已停止以免渲染出缺贴图的画面：\n" +
+                blenderError.substr(unreadable + 22);
+            return;
+        }
+        transient = LooksLikeFileProblem(blenderError);
+    }
+
     void WorkerLoop() {
         while (!stopRequested.load()) {
             WorkItem item;
@@ -5642,6 +7140,20 @@ struct NodeApp::Impl {
             LogInfo("render package started; package=" +
                     (item.packageId.empty() ? item.taskId : item.packageId) + "; frames=" +
                     std::to_string(item.frames.size()));
+            if (!item.libraryId.empty()) {
+                RunLibraryPackage(item);
+                {
+                    std::scoped_lock lock(currentTaskMutex);
+                    currentTaskId.clear();
+                    currentJobId.clear();
+                    currentPackageHasStartedFrame = false;
+                    currentRenderingFrame.reset();
+                    currentActivity = {};
+                }
+                --workerAssigned;
+                Notify();
+                continue;
+            }
             const std::string cancellationId = item.packageId.empty() ? item.taskId : item.packageId;
             auto abortBeforeFirstFrame = item.remote
                 ? PackageAbortSignal(cancellationId)
@@ -6184,7 +7696,8 @@ bool NodeApp::Start(std::wstring& error) {
     for (auto& thread : impl_->projectSyncThreads)
         thread = std::thread([this] { impl_->ProjectSyncLoop(); });
     impl_->schedulerThread = std::thread([this] { impl_->SchedulerLoop(); });
-    impl_->workerThread = std::thread([this] { impl_->WorkerLoop(); });
+    impl_->workerThread.Start([this] { impl_->WorkerLoop(); });
+    impl_->libraryThread.Start([this] { impl_->LibraryLoop(); });
     impl_->cacheThread = std::thread([this] { impl_->CacheMaintenanceLoop(); });
     LogInfo("node started; id=" + config.nodeId + "; port=" +
             std::to_string(config.httpPort));
@@ -6196,6 +7709,7 @@ void NodeApp::Stop() {
     impl_->stopRequested = true;
     impl_->server.stop();
     impl_->workCv.notify_all();
+    impl_->libraryCv.notify_all();
     if (impl_->serverThread.joinable()) impl_->serverThread.join();
     if (impl_->discoveryThread.joinable()) impl_->discoveryThread.join();
     if (impl_->manualPeerThread.joinable()) impl_->manualPeerThread.join();
@@ -6203,7 +7717,8 @@ void NodeApp::Stop() {
     for (auto& thread : impl_->projectSyncThreads)
         if (thread.joinable()) thread.join();
     if (impl_->schedulerThread.joinable()) impl_->schedulerThread.join();
-    if (impl_->workerThread.joinable()) impl_->workerThread.join();
+    impl_->workerThread.Join();
+    impl_->libraryThread.Join();
     if (impl_->cacheThread.joinable()) impl_->cacheThread.join();
     WSACleanup();
     LogInfo("node stopped");
@@ -6238,6 +7753,19 @@ bool NodeApp::UpdateConfig(Config config, std::wstring& error) {
         error = L"工程存储目录无效或无法访问";
         return false;
     }
+    if (config.storageMode != "" && config.storageMode != "local" &&
+        config.storageMode != "nas") {
+        error = L"存储模式无效";
+        return false;
+    }
+    if (config.storageMode == "nas" &&
+        (!SafeId(config.sharedLibraryId) || !config.sharedLibraryPath.is_absolute())) {
+        error = L"还没有选择 NAS 共享库";
+        return false;
+    }
+    const bool libraryChanged = config.storageMode != current.storageMode ||
+        config.sharedLibraryId != current.sharedLibraryId ||
+        config.sharedLibraryPath != current.sharedLibraryPath;
     const bool matchingIdChanged = config.inviteCode != current.inviteCode;
     if (matchingIdChanged) {
         std::string reconnectEndpoint = current.manualPeerEndpoint;
@@ -6299,9 +7827,146 @@ bool NodeApp::UpdateConfig(Config config, std::wstring& error) {
         std::scoped_lock lock(impl_->stateMutex);
         impl_->peers.clear();
     }
+    if (libraryChanged) {
+        // The same library can have a new path; its jobs follow.
+        if (config.UsesLibrary()) {
+            const SharedLibrary next =
+                LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+            std::scoped_lock lock(impl_->stateMutex);
+            for (auto& job : impl_->jobs) {
+                if (job.libraryId != next.id || job.libraryRoot == next.root) continue;
+                const SharedLibrary previous = LibraryAt(job.libraryRoot, job.libraryId);
+                auto follow = [&](fs::path& path) {
+                    if (path.empty()) return;
+                    const fs::path moved = ResolveLibraryReference(
+                        next, MakeLibraryReference(previous, path));
+                    if (!moved.empty()) path = moved;
+                };
+                follow(job.preparedProject);
+                follow(job.projectPayload);
+                follow(job.outputDirectory);
+                for (auto& frame : job.frames) {
+                    follow(frame.output);
+                    for (auto& [logical, path] : frame.artifacts) follow(path);
+                }
+                job.libraryRoot = next.root;
+            }
+        }
+        impl_->WakeLibrary(true);
+        ++impl_->jobRevision;
+    }
     impl_->Notify();
     LogInfo("settings updated for node " + config.nodeId);
     return true;
+}
+
+bool NodeApp::ConfigureLibrary(const fs::path& folder, std::wstring& result) {
+    Config config = GetConfig();
+    SharedLibrary library;
+    if (!OpenOrCreateLibrary(folder, config.nodeName, library, result)) return false;
+    if (!WriteLibraryNodeRecord(library, config.nodeId, config.nodeName, result)) {
+        result = L"NAS 共享库不能写入 " + library.root.wstring() + L"：" + result;
+        return false;
+    }
+    // Opening the library took a while; do not undo settings changed meanwhile.
+    config = GetConfig();
+    if (config.sharedLibraryId != library.id) config.defaultOutputPath.clear();
+    config.storageMode = "nas";
+    config.sharedLibraryPath = library.root;
+    config.sharedLibraryId = library.id;
+    config.sharedLibraryChosen = folder;
+    if (!UpdateConfig(std::move(config), result)) return false;
+    LogInfo("NAS library selected; path=" + WideToUtf8(library.root.wstring()) +
+            "; id=" + library.id);
+    result = L"已使用公司 NAS 模式，共享库：" + library.root.wstring();
+    return true;
+}
+
+bool NodeApp::UseLocalStorage(std::wstring& error) {
+    Config config = GetConfig();
+    config.storageMode = "local";
+    if (!UpdateConfig(std::move(config), error)) return false;
+    LogInfo("local storage mode selected");
+    return true;
+}
+
+bool NodeApp::SetDefaultOutput(const fs::path& folder, std::wstring& error) {
+    fs::path parent;
+    if (!folder.empty()) {
+        const auto network = ToNetworkPath(folder);
+        if (!network) {
+            error = L"渲染输出需要放在 NAS 上，所选位置在本机硬盘：" + folder.wstring();
+            return false;
+        }
+        const DWORD attributes = GetFileAttributesW(network->c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            error = L"无法打开输出文件夹 " + network->wstring() + L"：" +
+                DescribeNetworkError(attributes == INVALID_FILE_ATTRIBUTES
+                                         ? GetLastError() : ERROR_PATH_NOT_FOUND);
+            return false;
+        }
+        parent = *network;
+    }
+    Config config = GetConfig();
+    config.defaultOutputPath = parent;
+    return UpdateConfig(std::move(config), error);
+}
+
+LibraryStatus NodeApp::LibraryState() const { return impl_->CurrentLibraryStatus(); }
+
+bool NodeApp::BeginLibraryPreparation(
+    LibraryPreparation& preparation, std::wstring& error) const {
+    const Config config = GetConfig();
+    if (!config.UsesLibrary()) {
+        error = L"当前是本地模式";
+        return false;
+    }
+    const LibraryStatus status = impl_->CurrentLibraryStatus();
+    if (!status.Online()) {
+        error = status.message;
+        return false;
+    }
+    const SharedLibrary library =
+        LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+    preparation = {};
+    preparation.enabled = true;
+    preparation.root = library.root;
+    preparation.shareRoot = library.shareRoot;
+    preparation.jobId = NewRandomHex(8);
+    preparation.work =
+        library.PreflightDir() / Utf8ToWide(config.nodeId + "-" + preparation.jobId);
+    if (CreateDirectoryW(preparation.work.c_str(), nullptr)) return true;
+    error = L"无法在 NAS 共享库里新建文件夹：" + DescribeNetworkError(GetLastError());
+    return false;
+}
+
+fs::path NodeApp::PlannedOutputDirectory(const RenderJob& job, const fs::path& parent) const {
+    const Config config = GetConfig();
+    fs::path base = parent;
+    if (base.empty()) base = config.defaultOutputPath;
+    if (base.empty()) base = LibraryAt(job.libraryRoot, job.libraryId).OutputsDir();
+    const auto network = ToNetworkPath(base);
+    if (!network) return {};
+    // One folder per job: two jobs can never overwrite each other's images.
+    return *network / (SafeExportFolderComponent(Utf8ToWide(job.name)) + L"-" +
+                       Utf8ToWide(job.id.substr(0, 6)));
+}
+
+std::wstring NodeApp::SourceChangeNotice(const std::string& jobId) const {
+    const auto job = FindJob(jobId);
+    if (!job || !job->Library() || !impl_->CurrentLibraryStatus().Online()) return {};
+    const SharedLibrary library = LibraryAt(job->libraryRoot, job->libraryId);
+    LibraryManifest manifest;
+    if (LoadLibraryManifest(library, job->id, job->projectHash, manifest).state !=
+        AssetState::Ok)
+        return {};
+    FileStamp current;
+    DWORD code = ERROR_SUCCESS;
+    const fs::path source = ResolveLibraryReference(library, manifest.source);
+    if (source.empty() || !ReadFileStamp(source, current, code) ||
+        manifest.sourceStamp.Matches(current))
+        return {};
+    return L"原工程在提交后又保存过；这个任务仍渲染提交时的版本。需要新版本请重新提交。";
 }
 
 bool NodeApp::MigrateProjectStorage(
@@ -6605,10 +8270,8 @@ bool NodeApp::ResumeStoppedJob(const std::string& jobId, std::wstring& error) {
             error = L"只有已停止的任务可以恢复渲染";
             return false;
         }
-        if (job->artifactsPurgedAt.time_since_epoch() !=
-                std::chrono::system_clock::duration::zero() ||
-            !fs::is_regular_file(ProjectPayloadPath(*job))) {
-            error = L"任务工程缓存已经清理，无法恢复渲染";
+        if (const std::wstring problem = impl_->ProjectProblem(*job); !problem.empty()) {
+            error = problem + L"，无法恢复渲染";
             return false;
         }
         previous = *job;
@@ -6621,6 +8284,7 @@ bool NodeApp::ResumeStoppedJob(const std::string& jobId, std::wstring& error) {
             frame.assignedPackageId.clear();
             frame.assignedAt = {};
             frame.attemptToken.clear();
+            if (job->Library()) frame.dispatchAttempts = 0;
             frame.output.clear();
             frame.log.clear();
             frame.artifacts.clear();
@@ -6680,10 +8344,8 @@ bool NodeApp::RetryFailedFrames(const std::string& jobId, std::wstring& error) {
             error = L"未找到任务";
             return false;
         }
-        if (job->artifactsPurgedAt.time_since_epoch() !=
-                std::chrono::system_clock::duration::zero() ||
-            !fs::is_regular_file(ProjectPayloadPath(*job))) {
-            error = L"任务工程缓存已经清理，无法重新渲染";
+        if (const std::wstring problem = impl_->ProjectProblem(*job); !problem.empty()) {
+            error = problem + L"，无法重新渲染";
             return false;
         }
         previous = *job;
@@ -6696,6 +8358,7 @@ bool NodeApp::RetryFailedFrames(const std::string& jobId, std::wstring& error) {
             frame.assignedPackageId.clear();
             frame.assignedAt = {};
             frame.attemptToken.clear();
+            if (job->Library()) frame.dispatchAttempts = 0;
             frame.output.clear();
             frame.log.clear();
             frame.artifacts.clear();
@@ -6739,10 +8402,8 @@ bool NodeApp::RetryFrame(
             error = L"未找到任务";
             return false;
         }
-        if (job->artifactsPurgedAt.time_since_epoch() !=
-                std::chrono::system_clock::duration::zero() ||
-            !fs::is_regular_file(ProjectPayloadPath(*job))) {
-            error = L"任务工程缓存已经清理，无法重新渲染";
+        if (const std::wstring problem = impl_->ProjectProblem(*job); !problem.empty()) {
+            error = problem + L"，无法重新渲染";
             return false;
         }
         auto frame = std::find_if(job->frames.begin(), job->frames.end(),
@@ -6762,6 +8423,7 @@ bool NodeApp::RetryFrame(
         frame->assignedPackageId.clear();
         frame->assignedAt = {};
         frame->attemptToken.clear();
+        if (job->Library()) frame->dispatchAttempts = 0;
         frame->output.clear();
         frame->log.clear();
         frame->artifacts.clear();
@@ -6996,6 +8658,23 @@ bool NodeApp::DeleteJob(const std::string& jobId, std::wstring& error) {
         error = L"作业托管路径无效，已拒绝删除";
         return false;
     }
+    if (removed.Library() && removed.artifactsPurgedAt.time_since_epoch() ==
+                                 std::chrono::system_clock::duration::zero()) {
+        const Config config = GetConfig();
+        if (config.UsesLibrary() && config.sharedLibraryId == removed.libraryId) {
+            const LibraryStatus status = impl_->CurrentLibraryStatus();
+            if (!status.Online()) {
+                error = status.message + L"。作业已停止，NAS 恢复后请再次删除";
+                return false;
+            }
+            if (!RetireLibraryJob(LibraryAt(removed.libraryRoot, removed.libraryId), jobId,
+                                  config.nodeId, error))
+                return false;
+            impl_->WakeLibrary(false);
+        } else {
+            LogWarning("job record removed; its files stay in another library; job=" + jobId);
+        }
+    }
     const fs::path stagedDirectory = managedDirectory->parent_path() /
         Utf8ToWide(".deleting-" + jobId + "-" + NewRandomHex(6));
     std::error_code moveError;
@@ -7023,7 +8702,7 @@ bool NodeApp::DeleteJob(const std::string& jobId, std::wstring& error) {
         if (found == impl_->jobs.end()) return true;
         impl_->jobs.erase(found);
     }
-    impl_->QueueRemoteCleanup(removed);
+    if (!removed.Library()) impl_->QueueRemoteCleanup(removed);
     impl_->ProcessPendingCleanups();
     if (hadManagedDirectory) {
         std::error_code removeError;
@@ -7073,9 +8752,194 @@ bool ValidPreparedReport(const PreflightReport& report, std::wstring& error) {
     return true;
 }
 
+// Copies the files of a submission into the library with one progress value.
+// Between two folders of the same NAS Windows lets the server copy the data.
+class LibraryCopier {
+public:
+    LibraryCopier(std::atomic<bool>* cancel,
+                  const std::function<void(uint64_t, uint64_t)>& progress)
+        : cancel_(cancel), progress_(progress) {}
+
+    void Add(const fs::path& source, const fs::path& destination) {
+        std::error_code error;
+        const uint64_t size = fs::file_size(source, error);
+        files_.push_back({source, destination, error ? 0 : size});
+        total_ += files_.back().size;
+    }
+
+    bool Run(const fs::path& folder, std::wstring& error) {
+        if (total_ && !HasFileCapacity(folder, total_)) {
+            error = L"NAS 空间不足，这个工程还需要 " + std::to_wstring(total_ >> 20) + L" MB";
+            return false;
+        }
+        for (const auto& file : files_) {
+            std::error_code ignored;
+            fs::create_directories(file.destination.parent_path(), ignored);
+            DWORD code = ERROR_SUCCESS;
+            bool copied = false;
+            for (int attempt = 0; attempt < 4 && !copied; ++attempt) {
+                if (attempt) Sleep(static_cast<DWORD>(1000 * attempt));
+                if (cancel_ && cancel_->load()) break;
+                copied = CopyFileExW(file.source.c_str(), file.destination.c_str(), Report,
+                                     this, nullptr, 0) != FALSE;
+                code = GetLastError();
+                if (!copied && !IsNetworkOutage(code) && code != ERROR_SHARING_VIOLATION) break;
+            }
+            if (cancel_ && cancel_->load()) {
+                error = L"工程准备已取消";
+                return false;
+            }
+            if (!copied) {
+                error = L"无法复制到 NAS 共享库：" + file.source.wstring() + L"：" +
+                    DescribeNetworkError(code);
+                return false;
+            }
+            done_ += file.size;
+            if (progress_) progress_(done_, total_);
+        }
+        return true;
+    }
+
+private:
+    struct Item {
+        fs::path source, destination;
+        uint64_t size = 0;
+    };
+
+    static DWORD CALLBACK Report(LARGE_INTEGER, LARGE_INTEGER transferred, LARGE_INTEGER,
+                                 LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID context) {
+        auto* self = static_cast<LibraryCopier*>(context);
+        if (self->cancel_ && self->cancel_->load()) return PROGRESS_CANCEL;
+        if (self->progress_)
+            self->progress_(self->done_ + static_cast<uint64_t>(transferred.QuadPart),
+                            self->total_);
+        return PROGRESS_CONTINUE;
+    }
+
+    std::vector<Item> files_;
+    uint64_t total_ = 0;
+    uint64_t done_ = 0;
+    std::atomic<bool>* cancel_;
+    const std::function<void(uint64_t, uint64_t)>& progress_;
+};
+
+// Turns the preflight folder of a submission into the job folder of the
+// library. The project copy and files that were only on this computer go in;
+// files that are already on the network are listed with their size and time.
+bool StoreLibraryProject(RenderJob& job, const PreflightReport& report, const Config& config,
+                         std::wstring& error, std::atomic<bool>* cancel,
+                         const std::function<void(uint64_t, uint64_t)>& progress) {
+    const SharedLibrary library =
+        LibraryAt(config.sharedLibraryPath, config.sharedLibraryId);
+    const fs::path work = library.PreflightDir() /
+        Utf8ToWide(config.nodeId + "-" + report.library.jobId);
+    if (!config.UsesLibrary() || !SafeId(report.library.jobId) ||
+        report.library.work.lexically_normal() != work) {
+        error = L"工程准备期间更换了 NAS 共享库，请重新提交";
+        return false;
+    }
+    job.id = report.library.jobId;
+    for (size_t index = 0; index < job.frames.size(); ++index)
+        job.frames[index].taskId = job.id + "-" + std::to_string(job.frames[index].frame);
+    const std::wstring projectName = report.sourceProject.filename().wstring();
+    const fs::path source = ToNetworkPath(report.sourceProject).value_or(report.sourceProject);
+    LibraryManifest manifest;
+    DWORD code = ERROR_SUCCESS;
+    if (!ReadFileStamp(source, manifest.sourceStamp, code)) {
+        error = L"无法读取原工程：" + DescribeNetworkError(code);
+        return false;
+    }
+    LibraryCopier copier(cancel, progress);
+    const fs::path project = work / projectName;
+    if (!report.preparedCopy) copier.Add(source, project);
+    for (const auto& [from, to] : report.library.copies) {
+        if (!IsSafeRelativePath(to)) {
+            error = L"素材路径无效：" + from.wstring();
+            return false;
+        }
+        copier.Add(from, work / fs::path(Utf8ToWide(to)));
+    }
+    // The tex folder of a project on a local disk belongs to the project.
+    const fs::path tex = report.sourceProject.parent_path() / L"tex";
+    std::error_code folderError;
+    if (!ToNetworkPath(report.sourceProject) && fs::is_directory(tex, folderError)) {
+        try {
+            for (const auto& entry : fs::recursive_directory_iterator(tex)) {
+                const DWORD attributes = GetFileAttributesW(entry.path().c_str());
+                if (attributes == INVALID_FILE_ATTRIBUTES ||
+                    (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    error = L"tex 文件夹包含链接或重解析点：" + entry.path().wstring();
+                    return false;
+                }
+                if (entry.is_regular_file())
+                    copier.Add(entry.path(),
+                               work / L"tex" / entry.path().lexically_relative(tex));
+            }
+        } catch (const std::exception& exception) {
+            error = L"无法读取 tex 文件夹：" + Utf8ToWide(exception.what());
+            return false;
+        }
+    }
+    if (!copier.Run(work, error)) return false;
+
+    manifest.libraryId = library.id;
+    manifest.jobId = job.id;
+    manifest.ownerNodeId = config.nodeId;
+    manifest.ownerName = config.nodeName;
+    manifest.project = "library://jobs/" + job.id + "/" + WideToUtf8(projectName);
+    manifest.source = MakeLibraryReference(library, source);
+    auto addAsset = [&](const std::string& reference, const fs::path& path) {
+        LibraryAsset asset{reference, {}};
+        bool read = false;
+        for (int attempt = 0; attempt < 4 && !read; ++attempt) {
+            if (attempt) Sleep(static_cast<DWORD>(400 * attempt));
+            read = ReadFileStamp(path, asset.stamp, code);
+            if (!read && !IsNetworkOutage(code)) break;
+        }
+        if (!read) {
+            error = L"无法读取素材 " + path.wstring() + L"：" + DescribeNetworkError(code);
+            return false;
+        }
+        manifest.assets.push_back(std::move(asset));
+        return true;
+    };
+    if (!addAsset(manifest.project, project)) return false;
+    for (const auto& path : report.library.assets) {
+        if (cancel && cancel->load()) {
+            error = L"工程准备已取消";
+            return false;
+        }
+        if (!addAsset(MakeLibraryReference(library, path), path)) return false;
+    }
+    for (const auto& path : report.library.fixedAssets)
+        if (!addAsset("path://" + WideToUtf8(path.generic_wstring()), path)) return false;
+    manifest.knownMissing = report.library.unreadable;
+    const std::string text = SerializeLibraryManifest(manifest);
+    if (!WriteFileAtomic(work / L"project.json", text, error, true)) return false;
+    if (cancel && cancel->load()) {
+        error = L"工程准备已取消";
+        return false;
+    }
+    const fs::path directory = library.JobDir(job.id);
+    if (!MoveFolder(work, directory, code)) {
+        error = L"无法在 NAS 共享库里创建任务：" + DescribeNetworkError(code);
+        return false;
+    }
+    job.libraryId = library.id;
+    job.libraryRoot = library.root;
+    job.preparedProject = directory / projectName;
+    job.projectPayload = job.preparedProject;
+    job.projectHash = Sha256Prefix(text, 64);
+    LogInfo("project stored in the NAS library; job=" + job.id + "; assets in place=" +
+            std::to_string(manifest.assets.size() - 1) + "; copied files=" +
+            std::to_string(report.library.copies.size()));
+    return true;
+}
+
 // Fills a new job from a prepared report and snapshots its project.
 bool InitializeJob(RenderJob& job, std::string name, const PreflightReport& report,
-                   const fs::path& storageRoot, int frameStart, int frameEnd, int frameStep,
+                   const Config& config, const fs::path& storageRoot,
+                   int frameStart, int frameEnd, int frameStep,
                    std::wstring& error, std::atomic<bool>* cancel,
                    const std::function<void(uint64_t, uint64_t)>& progress) {
     job.id = NewRandomHex(8);
@@ -7103,6 +8967,8 @@ bool InitializeJob(RenderJob& job, std::string name, const PreflightReport& repo
         }
         if (frame > frameEnd - frameStep) break;
     }
+    if (report.library.enabled)
+        return StoreLibraryProject(job, report, config, error, cancel, progress);
     const fs::path jobDirectory = storageRoot / L"jobs" / Utf8ToWide(job.id);
     std::error_code ignored;
     fs::create_directories(jobDirectory / L"outputs", ignored);
@@ -7134,8 +9000,8 @@ std::string NodeApp::SubmitPrepared(
         return {};
     }
     RenderJob job;
-    if (!InitializeJob(job, std::move(name), report, ProjectStorageDir(), frameStart, frameEnd,
-                       frameStep, error, nullptr, {}))
+    if (!InitializeJob(job, std::move(name), report, GetConfig(), ProjectStorageDir(),
+                       frameStart, frameEnd, frameStep, error, nullptr, {}))
         return {};
     {
         std::scoped_lock lock(impl_->stateMutex);
@@ -7168,22 +9034,29 @@ std::string NodeApp::CreatePreparedDraft(
         return {};
     }
     RenderJob job;
-    if (!InitializeJob(job, std::move(name), report, ProjectStorageDir(), report.frameStart,
-                       report.frameEnd, report.frameStep, error, cancel, progress))
+    const Config config = GetConfig();
+    if (config.UsesLibrary() != report.library.enabled) {
+        error = L"工程准备期间切换了存储模式，请重新提交";
         return {};
+    }
+    if (!InitializeJob(job, std::move(name), report, config, ProjectStorageDir(),
+                       report.frameStart, report.frameEnd, report.frameStep, error, cancel,
+                       progress))
+        return {};
+    if (job.Library()) job.outputDirectory = PlannedOutputDirectory(job);
     const std::string id = job.id;
     const fs::path jobDir = ProjectStorageDir() / L"jobs" / Utf8ToWide(id);
     job.stage = JobStage::Uploading;
     job.packageSize = 5;
     std::error_code sizeError;
-    const uint64_t total = fs::file_size(ProjectPayloadPath(job), sizeError);
+    const uint64_t total = job.Library()
+        ? 0 : fs::file_size(ProjectPayloadPath(job), sizeError);
     {
         std::scoped_lock lock(impl_->stateMutex);
         const auto now = std::chrono::steady_clock::now();
         for (const auto& [nodeId, peer] : impl_->peers) {
             if (now - peer.lastSeen > kPeerTimeout || !peer.trusted ||
-                !peer.shareEnabled || !peer.supportsProjectCache || !peer.rendererReady ||
-                (job.projectBundle && !PeerSupportsProjectBundle(peer)))
+                !peer.shareEnabled || !peer.rendererReady || !PeerAcceptsJob(job, peer))
                 continue;
             ProjectTransfer transfer;
             transfer.nodeId = nodeId;
@@ -7201,6 +9074,11 @@ std::string NodeApp::CreatePreparedDraft(
         if (message) error = message;
         std::error_code ignored;
         fs::remove_all(jobDir, ignored);
+        std::wstring retireError;
+        if (job.Library() &&
+            !RetireLibraryJob(LibraryAt(job.libraryRoot, job.libraryId), id, config.nodeId,
+                              retireError))
+            LogWarning("cancelled library job was not removed: " + WideToUtf8(retireError));
         return std::string{};
     };
     if (cancel && cancel->load()) return discard(L"工程准备已取消");
@@ -7242,7 +9120,8 @@ bool NodeApp::ConfigureAndStartTest(
     int frameStep,
     size_t packageSize,
     const std::wstring& testFrameExpression,
-    std::wstring& error) {
+    std::wstring& error,
+    const fs::path& outputParent) {
     if (!SafeId(jobId) || frameStart < kBlenderFrameMin || frameEnd < frameStart ||
         frameEnd > kBlenderFrameMax || frameStep < 1 || packageSize < 1 ||
         packageSize > 20) {
@@ -7260,6 +9139,28 @@ bool NodeApp::ConfigureAndStartTest(
     }
     std::vector<int> tests;
     if (!ParseFrameSelection(testFrameExpression, allowed, tests, error)) return false;
+    fs::path outputDirectory;
+    if (const auto draft = FindJob(jobId); draft && draft->Library()) {
+        const LibraryStatus status = impl_->CurrentLibraryStatus();
+        if (!status.Online()) {
+            error = status.message;
+            return false;
+        }
+        outputDirectory = outputParent.empty() ? draft->outputDirectory
+                                               : PlannedOutputDirectory(*draft, outputParent);
+        if (outputDirectory.empty()) {
+            error = L"渲染输出需要放在 NAS 上，所选位置在本机硬盘：" + outputParent.wstring();
+            return false;
+        }
+        const fs::path parent = outputDirectory.parent_path();
+        if (GetFileAttributesW(parent.c_str()) == INVALID_FILE_ATTRIBUTES ||
+            (!CreateDirectoryW(outputDirectory.c_str(), nullptr) &&
+             GetLastError() != ERROR_ALREADY_EXISTS)) {
+            error = L"无法在输出位置新建文件夹 " + outputDirectory.wstring() + L"：" +
+                DescribeNetworkError(GetLastError());
+            return false;
+        }
+    }
     std::unique_lock stageGate(impl_->jobStageGateMutex);
     RenderJob previous;
     {
@@ -7290,6 +9191,7 @@ bool NodeApp::ConfigureAndStartTest(
         }
         job->packageSize = packageSize;
         job->testFrames = std::move(tests);
+        if (!outputDirectory.empty()) job->outputDirectory = outputDirectory;
         Config config = GetConfig();
         auto profile = std::find_if(
             config.renderSoftwareProfiles.begin(), config.renderSoftwareProfiles.end(),
@@ -7458,8 +9360,11 @@ bool NodeApp::SetJobParticipants(
         }
         previous = *job;
         const JobStage previousStage = job->stage;
+        // Nothing is transferred for a library job, so there is no size to show
+        // and no reason to wait for the NAS here.
         std::error_code sizeError;
-        const uint64_t totalBytes = fs::file_size(ProjectPayloadPath(*job), sizeError);
+        const uint64_t totalBytes = job->Library()
+            ? 0 : fs::file_size(ProjectPayloadPath(*job), sizeError);
         const auto now = std::chrono::steady_clock::now();
 
         // Validate every newly selected node before mutating the live job so a
@@ -7473,10 +9378,12 @@ bool NodeApp::SetJobParticipants(
             const bool peerEligible = peer != impl_->peers.end() &&
                 now - peer->second.lastSeen <= kPeerTimeout &&
                 peer->second.trusted && peer->second.shareEnabled &&
-                peer->second.supportsProjectCache && peer->second.rendererReady &&
-                (!job->projectBundle || PeerSupportsProjectBundle(peer->second));
+                peer->second.rendererReady && PeerAcceptsJob(*job, peer->second);
             if (!peerEligible) {
-                error = L"所选的新渲染主机当前离线、未共享算力或没有可用的 Blender";
+                error = job->Library()
+                    ? L"所选的新渲染主机当前离线、未共享算力、没有可用的 Blender，"
+                      L"或没有连接同一个 NAS 共享库"
+                    : L"所选的新渲染主机当前离线、未共享算力或没有可用的 Blender";
                 return false;
             }
         }
@@ -7488,11 +9395,13 @@ bool NodeApp::SetJobParticipants(
             const bool peerEligible = peer != impl_->peers.end() &&
                 now - peer->second.lastSeen <= kPeerTimeout &&
                 peer->second.trusted && peer->second.shareEnabled &&
-                peer->second.supportsProjectCache && peer->second.rendererReady &&
-                (!job->projectBundle || PeerSupportsProjectBundle(peer->second));
+                peer->second.rendererReady && PeerAcceptsJob(*job, peer->second);
             if (transfer == job->projectTransfers.end()) {
                 if (!peerEligible) {
-                    error = L"所选的新渲染主机当前离线、未共享算力或没有可用的 Blender";
+                    error = job->Library()
+                    ? L"所选的新渲染主机当前离线、未共享算力、没有可用的 Blender，"
+                      L"或没有连接同一个 NAS 共享库"
+                    : L"所选的新渲染主机当前离线、未共享算力或没有可用的 Blender";
                     return false;
                 }
                 ProjectTransfer added;
@@ -9064,6 +10973,28 @@ bool RunSelfTest(std::wstring& report) {
             report = L"Known worker task-state recovery failed";
             return false;
         }
+        // The NAS capability must be signed, and it must not change the discovery
+        // signature that 0.3.0 computers check.
+        Config librarySignatureConfig;
+        librarySignatureConfig.clusterToken = "library-signature-token";
+        json libraryBeacon = {{"node_id", "nas-node"}, {"nonce", "00112233"}, {"protocol", 15},
+                              {"library_version", kLibraryProtocol}, {"library_id", "lib-1"},
+                              {"library_ready", true}};
+        libraryBeacon["library_proof"] = LibraryCapabilityProof(
+            librarySignatureConfig, "nas-node", "00112233", kLibraryProtocol, "lib-1", true);
+        json plainBeacon = {{"node_id", "nas-node"}, {"nonce", "00112233"}, {"protocol", 15}};
+        Peer libraryPeer, forgedPeer;
+        ReadLibraryCapability(librarySignatureConfig, libraryBeacon, false, libraryPeer);
+        json forgedBeacon = libraryBeacon;
+        forgedBeacon["library_id"] = "lib-2";
+        ReadLibraryCapability(librarySignatureConfig, forgedBeacon, false, forgedPeer);
+        if (libraryPeer.libraryId != "lib-1" || !libraryPeer.libraryReady ||
+            !forgedPeer.libraryId.empty() ||
+            DiscoverySignature(librarySignatureConfig, libraryBeacon) !=
+                DiscoverySignature(librarySignatureConfig, plainBeacon)) {
+            report = L"NAS library capability signature self-test failed";
+            return false;
+        }
         http::Server server;
         fs::path received = root / L"received.bin";
         fs::path cancelledReceive = root / L"cancelled.bin";
@@ -10541,13 +12472,20 @@ bool RunSelfTest(std::wstring& report) {
             origin.Stop();
             worker.Stop();
         }
+        std::wstring libraryReport;
+        const bool librarySuitePassed = !clusterSuitePassed ||
+            RunLibrarySelfTest(root / L"library", libraryReport);
         std::error_code ignored;
         fs::remove_all(root, ignored);
+        if (!librarySuitePassed) {
+            report = libraryReport;
+            return false;
+        }
         if (!clusterSuitePassed) {
             report = L"双节点调度自检失败：" + error;
             return false;
         }
-        report = L"SELF_TEST_OK：配置、手动 Blender 路径、工程存储迁移、可取消流式传输、仅空闲接单、双节点五帧分发、停止栅栏和掉线重派均通过";
+        report = L"SELF_TEST_OK：配置、手动 Blender 路径、工程存储迁移、可取消流式传输、仅空闲接单、双节点五帧分发、停止栅栏、掉线重派和公司 NAS 模式均通过";
         return true;
     } catch (const std::exception& exception) {
         report = L"自检异常：" + Utf8ToWide(exception.what());

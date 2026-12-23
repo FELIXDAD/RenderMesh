@@ -1,3 +1,4 @@
+#include "Library.hpp"
 #include "Render.hpp"
 #include "BlenderInstaller.hpp"
 #include "Cli.hpp"
@@ -185,6 +186,11 @@ enum ControlId {
     ID_INSTALL_BLENDER,
     ID_PROJECT_STORAGE_PATH,
     ID_CHANGE_PROJECT_STORAGE,
+    ID_OUTPUT_LOCATION,
+    ID_CHANGE_OUTPUT_LOCATION,
+    ID_LABEL_OUTPUT_LOCATION,
+    ID_CONFIG_OUTPUT,
+    ID_CONFIG_OUTPUT_BROWSE,
     ID_TRAY_STATUS,
     ID_TRAY_TOGGLE_SHARE,
     ID_TRAY_EXIT,
@@ -271,6 +277,7 @@ enum class InternalDialogMode {
     BlenderMissing,
     BlenderVersionPicker,
     CloseBehavior,
+    StorageSetup,
     Notice,
 };
 InternalDialogMode gInternalDialogMode = InternalDialogMode::DeleteConfirmation;
@@ -299,6 +306,10 @@ bool gPreviewConfigWindow = false;
 bool gPreviewConfigDrawer = false;
 bool gPreviewDropOverlay = false;
 bool gPreviewBlenderMissing = false;
+bool gPreviewStorageSetup = false;
+// The first-run question was closed without an answer; ask again next time.
+bool gStorageSetupPostponed = false;
+fs::path gConfigOutputParent;
 bool gDropOverlayVisible = false;
 class MainDropTarget;
 MainDropTarget* gMainDropTarget = nullptr;
@@ -384,6 +395,7 @@ enum class JobOperationKind {
     Generic,
     CancelUpload,
     StorageMigration,
+    LibrarySetup,
 };
 
 struct JobOperationResult {
@@ -444,6 +456,7 @@ enum class WorkflowProgressStage : WPARAM {
     FetchingBlenderCatalog = 6,
     ApplyingUpdate = 7,
     MigratingStorage = 8,
+    ConnectingLibrary = 9,
 };
 
 WorkflowProgressStage gWorkflowProgressStage = WorkflowProgressStage::Inspecting;
@@ -2263,6 +2276,8 @@ void StartLanUpdateCheck(bool manual = false);
 void MaybeShowLanUpdateOffer();
 void StartLanUpdateDownload(const UpdateOffer& offer);
 void MaybeShowBlenderInstallPrompt();
+bool MaybeShowStorageSetup();
+void ChooseSharedLibrary();
 void StartBlenderCatalogFetch(bool configureOptix);
 void StartBlenderInstall(const BlenderRelease& release, bool configureOptix);
 void StopBlenderInstallThread();
@@ -2397,6 +2412,16 @@ void UpdateFramePreview() {
     StopPreviewGeneration();
     gPreviewSource.clear();
     gPreviewTaskId = frame.taskId;
+    if (job->Library() && !frame.output.empty() &&
+        job->libraryId == gApp->GetConfig().sharedLibraryId &&
+        !gApp->LibraryState().Online()) {
+        // Opening a file on a dead server would freeze the window.
+        gPreviewTaskId.clear();
+        ReplacePreviewBitmap(nullptr);
+        SetWindowTextW(GetDlgItem(gDetailWindow, ID_DETAIL_PREVIEW_STATUS),
+                       L"NAS 未连接，恢复后可以预览");
+        return;
+    }
     if (frame.output.empty() || !fs::is_regular_file(frame.output)) {
         ReplacePreviewBitmap(nullptr);
         SetWindowTextW(GetDlgItem(gDetailWindow, ID_DETAIL_PREVIEW_STATUS),
@@ -2417,7 +2442,9 @@ void UpdateFramePreview() {
         "RenderMesh-preview-cache-v1",
         WideToUtf8(frame.output.wstring()) + "|" + std::to_string(fileSize) + "|" +
             std::to_string(static_cast<long long>(modified)));
-    fs::path previewPath = gApp->ProjectStorageDir() / L"previews" /
+    // Previews of library jobs stay with the job, not on the local disk.
+    fs::path previewPath = (job->Library() ? job->preparedProject.parent_path()
+                                           : gApp->ProjectStorageDir()) / L"previews" /
         Utf8ToWide(cacheKey + ".png");
     if (fs::is_regular_file(previewPath)) {
         if (HBITMAP bitmap = LoadPreviewBitmap(previewPath, 1280, 800)) {
@@ -2730,6 +2757,7 @@ void ExecuteJobContextCommand(UINT command, const RenderJob& job) {
                     break;
                 }
             }
+            if (directory.empty() && job.Library()) directory = job.outputDirectory;
             if (directory.empty())
                 directory = gApp->ProjectStorageDir() / L"jobs" /
                     Utf8ToWide(job.id) / L"outputs";
@@ -2742,8 +2770,11 @@ void ExecuteJobContextCommand(UINT command, const RenderJob& job) {
         case ID_JOB_START_FULL:
             if (!gApp->StartFullRender(job.id, error))
                 ShowInternalNotice(L"无法开始全速渲染", error);
-            else
+            else {
                 SetStatusText(L"测试已确认，正式帧已进入全速渲染。");
+                const std::wstring notice = gApp->SourceChangeNotice(job.id);
+                if (!notice.empty()) ShowInternalNotice(L"原工程有更新的版本", notice);
+            }
             break;
         case ID_JOB_RESUME:
             if (!gApp->ResumeStoppedJob(job.id, error))
@@ -3311,6 +3342,84 @@ void ShowCloseBehaviorSelectionMenu() {
     }
 }
 
+// Shows where projects and images go. Local mode looks like earlier releases.
+void RefreshStorageSettings(const Config& config) {
+    if (!config.UsesLibrary()) {
+        SetText(ID_PROJECT_STORAGE_PATH, config.projectStoragePath.wstring());
+        SetText(ID_OUTPUT_LOCATION, L"按每个工程自己的输出设置");
+        EnableWindow(Item(ID_CHANGE_OUTPUT_LOCATION), FALSE);
+        return;
+    }
+    const LibraryStatus status = gApp->LibraryState();
+    const wchar_t* state = status.Online() ? L"已连接"
+        : status.health == LibraryHealth::Checking ? L"正在连接" : L"未连接";
+    SetText(ID_PROJECT_STORAGE_PATH,
+            L"公司 NAS（" + std::wstring(state) + L"）  " + config.sharedLibraryPath.wstring());
+    SetText(ID_OUTPUT_LOCATION,
+            (config.defaultOutputPath.empty()
+                 ? LibraryAt(config.sharedLibraryPath, config.sharedLibraryId).OutputsDir()
+                 : config.defaultOutputPath).wstring());
+    EnableWindow(Item(ID_CHANGE_OUTPUT_LOCATION), TRUE);
+}
+
+void LoadConfigIntoUi();
+
+void ShowStorageMenu() {
+    HWND button = Item(ID_CHANGE_PROJECT_STORAGE);
+    if (!button) return;
+    const bool nas = gApp->GetConfig().UsesLibrary();
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1,
+                nas ? L"更换 NAS 共享库…" : L"切换到公司 NAS 模式…");
+    if (nas) AppendMenuW(menu, MF_STRING, 2, L"切换到本地模式");
+    AppendMenuW(menu, MF_STRING, 3, nas ? L"更改本机日志和控制文件的位置…"
+                                        : L"更改本地工程存储位置…");
+    RECT rect{};
+    GetWindowRect(button, &rect);
+    const UINT command = TrackAndCloseContextMenu(gWindow, menu, rect.left, rect.bottom + 4);
+    if (command == 1) DeferMenuAction([] { ChooseSharedLibrary(); });
+    if (command == 2)
+        DeferMenuAction([] {
+            std::wstring error;
+            if (!gApp->UseLocalStorage(error)) {
+                ShowInternalNotice(L"无法切换存储模式", error);
+                return;
+            }
+            LoadConfigIntoUi();
+            SetStatusText(L"已切换到本地模式。NAS 上已有的任务和成片都保留，切换回来后可以继续。");
+        });
+    if (command == 3) DeferMenuAction([] { StartProjectStorageMigration(); });
+}
+
+void ChooseOutputLocation() {
+    const Config config = gApp->GetConfig();
+    if (!config.UsesLibrary()) return;
+    HWND button = Item(ID_CHANGE_OUTPUT_LOCATION);
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, L"选择 NAS 上的文件夹…");
+    AppendMenuW(menu, MF_STRING, 2, L"恢复默认（共享库的 outputs）");
+    RECT rect{};
+    GetWindowRect(button, &rect);
+    const UINT command = TrackAndCloseContextMenu(gWindow, menu, rect.left, rect.bottom + 4);
+    if (command != 1 && command != 2) return;
+    DeferMenuAction([command] {
+        std::wstring selected;
+        if (command == 1) {
+            selected = ChooseFolder(L"选择渲染输出在 NAS 上的位置",
+                                    gApp->LibraryState().Online()
+                                        ? gApp->GetConfig().sharedLibraryPath : fs::path{});
+            if (selected.empty()) return;
+        }
+        std::wstring error;
+        if (!gApp->SetDefaultOutput(selected, error)) {
+            ShowInternalNotice(L"无法使用这个输出位置", error);
+            return;
+        }
+        LoadConfigIntoUi();
+        SetStatusText(L"渲染输出位置已更新，对之后新建的任务生效");
+    });
+}
+
 void LoadConfigIntoUi() {
     gLoadingSettings = true;
     Config config = gApp->GetConfig();
@@ -3331,7 +3440,7 @@ void LoadConfigIntoUi() {
     const fs::path blender = LocalRendererPath(config);
     SetText(ID_BLENDER_PATH, blender.empty()
         ? L"未检测到 Blender" : blender.wstring());
-    SetText(ID_PROJECT_STORAGE_PATH, config.projectStoragePath.wstring());
+    RefreshStorageSettings(config);
     EnableWindow(Item(ID_SILENT_AUTO_START), config.autoStart ? TRUE : FALSE);
     InvalidateRect(Item(ID_AUTO_START), nullptr, FALSE);
     InvalidateRect(Item(ID_SILENT_AUTO_START), nullptr, FALSE);
@@ -3833,9 +3942,11 @@ void RefreshLists() {
                        176 + chromeTop};
             InvalidateRect(gWindow, &cards, FALSE);
         }
-        SetStatusText(DashboardStatusText(config.pairingPending,
-                                          nextDashboard.rendererReady,
-                                          manualStatus));
+        const LibraryStatus library = gApp->LibraryState();
+        SetStatusText(config.UsesLibrary() && !library.Online()
+            ? library.message
+            : DashboardStatusText(config.pairingPending, nextDashboard.rendererReady,
+                                  manualStatus));
     } else if (gCurrentPage == 1) {
         const uint64_t revision = gApp->JobRevision();
         if (revision == gLastJobRevision) {
@@ -3844,6 +3955,7 @@ void RefreshLists() {
             return;
         }
         gLastJobRevision = revision;
+        const LibraryStatus library = gApp->LibraryState();
         auto values = gApp->Jobs();
         std::stable_sort(values.begin(), values.end(), [](const RenderJob& left,
                                                           const RenderJob& right) {
@@ -3868,7 +3980,15 @@ void RefreshLists() {
                     started = frame.startedAt;
                 if (frame.endedAt > ended) ended = frame.endedAt;
             }
-            const std::wstring state = JobStageLabel(job.stage);
+            std::wstring state = JobStageLabel(job.stage);
+            ui::VisualState visual = JobStageVisualState(job.stage);
+            // Say why nothing happens instead of showing "rendering".
+            if (job.Library() && (job.stage == JobStage::Testing ||
+                                  job.stage == JobStage::Rendering) &&
+                (!library.Online() || job.libraryId != config.sharedLibraryId)) {
+                state = L"等待 NAS";
+                visual = ui::VisualState::Warning;
+            }
             jobRows.push_back({
                 Utf8ToWide(job.id),
                 {
@@ -3882,11 +4002,12 @@ void RefreshLists() {
                         active ? std::chrono::system_clock::time_point{} : ended),
                     FormatTime(started), active ? L"-" : FormatTime(ended),
                 },
-                JobStageVisualState(job.stage),
+                visual,
             });
         }
         SyncTable(Item(ID_JOBS), gJobRows, std::move(jobRows));
         FitMainListColumns();
+        if (config.UsesLibrary() && !library.Online()) SetStatusText(library.message);
     } else if (gCurrentPage == 2) {
         const auto records = gApp->Contributions();
         std::vector<ui::Row> contributionRows;
@@ -3916,6 +4037,7 @@ void RefreshLists() {
         FitMainListColumns();
     }
 
+    if (gCurrentPage == 3 && config.UsesLibrary()) RefreshStorageSettings(config);
     if (gDetailWindow) RefreshJobDetail();
     gLastRefresh = std::chrono::steady_clock::now();
 }
@@ -3958,6 +4080,19 @@ void StartImport(const fs::path& source, bool ignoreAssetWarnings = false) {
         ShowInternalNotice(L"无法提交", L"请选择受支持的工程文件，并检查任务名称。");
         return;
     }
+    auto library = std::make_shared<LibraryPreparation>();
+    if (gApp->GetConfig().UsesLibrary()) {
+        std::wstring libraryError;
+        if (!gApp->BeginLibraryPreparation(*library, libraryError)) {
+            gPreflightRunning = false;
+            gNewJobFlow = false;
+            CloseWorkflowProgress();
+            ShowInternalNotice(L"NAS 共享库不可用",
+                               libraryError + L"\n\n工程没有提交，也没有写到本机硬盘。"
+                               L"NAS 恢复后请重新添加。");
+            return;
+        }
+    }
     ShowWorkflowProgress(WorkflowProgressStage::Inspecting);
     EnableWindow(Item(ID_SUBMIT), FALSE);
     SetStatusText(ignoreAssetWarnings
@@ -3972,7 +4107,8 @@ void StartImport(const fs::path& source, bool ignoreAssetWarnings = false) {
         Utf8ToWide(NewRandomHex(6));
     gPreflight = std::thread([=, name = std::move(name)] {
         PreflightReport report = adapter->Prepare(
-            config, dataDir, source, work, ignoreAssetWarnings, &gPreflightStop);
+            config, dataDir, source, work, ignoreAssetWarnings, &gPreflightStop, false,
+            library->enabled ? library.get() : nullptr);
         auto result = std::make_unique<PreflightUiResult>();
         result->message = report.summary;
         result->canIgnoreAssetWarnings = report.canIgnoreAssetWarnings;
@@ -3992,6 +4128,8 @@ void StartImport(const fs::path& source, bool ignoreAssetWarnings = false) {
             result->cancelled = !result->ok && gPreflightStop.load();
             if (!result->ok)
                 result->message = L"工程检查通过，但任务创建失败：" + error;
+            else if (library->enabled)
+                result->message += L"\n任务已保存到 NAS 共享库；各台电脑直接从 NAS 渲染。";
             else
                 result->message += L"\n任务已创建；有可用节点时自动分发，否则由本机渲染。";
             if (result->ok && report.assetWarningsIgnored)
@@ -4002,6 +4140,8 @@ void StartImport(const fs::path& source, bool ignoreAssetWarnings = false) {
         }
         std::error_code ignored;
         fs::remove_all(work, ignored);
+        // Gone already when the job was created; the folder became the job.
+        if (library->enabled) RemoveTree(library->work);
         gPreflightRunning = false;
         if (PostMessageW(gWindow, WM_RM_PREFLIGHT, result->ok ? 1 : 0,
                          reinterpret_cast<LPARAM>(result.get())))
@@ -4172,6 +4312,21 @@ std::wstring TransferStateLabel(ProjectTransferState state) {
     return L"-";
 }
 
+// Library jobs are not copied; the participants only prove their access.
+std::wstring LibraryAccessLabel(ProjectTransferState state) {
+    switch (state) {
+        case ProjectTransferState::Pending: return L"等待检查";
+        case ProjectTransferState::Checking:
+        case ProjectTransferState::Uploading: return L"检查 NAS";
+        case ProjectTransferState::Cached:
+        case ProjectTransferState::Completed: return L"可读取";
+        case ProjectTransferState::Failed: return L"无法读取";
+        case ProjectTransferState::Offline: return L"不可用";
+        case ProjectTransferState::Excluded: return L"已移出";
+    }
+    return L"-";
+}
+
 std::wstring FormatTransferBytes(uint64_t value) {
     const wchar_t* units[] = {L"B", L"KB", L"MB", L"GB", L"TB"};
     double number = static_cast<double>(value);
@@ -4319,12 +4474,14 @@ void RefreshUploadWindow() {
             if (!hardware.empty()) hardware += L" / ";
             hardware += Utf8ToWide(transfer.gpuModels.front());
         }
-        std::wstring progress = excluded ? L"-" : std::to_wstring(percent) + L"%  " +
+        std::wstring progress = excluded ? L"-" : job->Library() ? L"不复制工程"
+            : std::to_wstring(percent) + L"%  " +
             FormatTransferBytes(transfer.transferredBytes) + L" / " +
             FormatTransferBytes(total);
         rows.push_back({Utf8ToWide(transfer.nodeId), {
             Utf8ToWide(transfer.nodeName), hardware.empty() ? L"未报告" : hardware,
-            TransferStateLabel(transfer.state), progress,
+            job->Library() ? LibraryAccessLabel(transfer.state)
+                           : TransferStateLabel(transfer.state), progress,
             transfer.bytesPerSecond > 0
                 ? FormatTransferBytes(static_cast<uint64_t>(transfer.bytesPerSecond)) + L"/s"
                 : L"-",
@@ -4344,8 +4501,8 @@ void RefreshUploadWindow() {
             continue;
         const bool bundleCapable =
             !job->projectBundle || peer.supportsResumableProjectUpload;
-        const bool eligible = peer.shareEnabled && peer.supportsProjectCache &&
-            peer.rendererReady && bundleCapable;
+        const bool eligible = peer.shareEnabled && peer.rendererReady &&
+            PeerAcceptsJob(*job, peer);
         if (eligible) gUploadSelectableNodeIds.insert(peer.nodeId);
         std::wstring hardware = Utf8ToWide(peer.cpuModel);
         if (!peer.gpuModels.empty()) {
@@ -4355,6 +4512,15 @@ void RefreshUploadWindow() {
         std::wstring detail;
         if (!peer.shareEnabled) detail = L"该电脑未开启算力共享";
         else if (!peer.rendererReady) detail = L"该电脑未检测到可用的 Blender";
+        else if (job->Library() && peer.libraryId.empty())
+            detail = L"该电脑没有使用 NAS 模式，或 RenderMesh 版本不支持 NAS 模式";
+        else if (job->Library() && peer.libraryId != job->libraryId)
+            detail = L"该电脑连接的是另一个 NAS 共享库";
+        else if (job->Library() && !peer.libraryReady)
+            detail = L"该电脑暂时连接不上 NAS 共享库";
+        else if (job->Library()) detail = L"加入后会先检查它能否读取 NAS 上的工程";
+        else if (!peer.libraryId.empty())
+            detail = L"该电脑使用公司 NAS 模式，不接收工程副本";
         else if (!peer.supportsProjectCache) detail = L"该电脑版本过旧，不支持工程缓存";
         else if (!bundleCapable)
             detail = L"该工程包含 tex 文件夹；请先把该电脑更新到 RenderMesh 0.2.29 或更高版本";
@@ -4369,7 +4535,8 @@ void RefreshUploadWindow() {
     gUploadSyncingChecks = false;
     const std::wstring summary = Utf8ToWide(job->name) + L"  ·  " +
         JobStageLabel(job->stage) + L"  ·  参与 " + std::to_wstring(included) +
-        L" 台，其中 " + std::to_wstring(ready) + L" 台已同步";
+        L" 台，其中 " + std::to_wstring(ready) +
+        (job->Library() ? L" 台可以直接读取 NAS" : L" 台已同步");
     SetWindowTextIfChanged(GetDlgItem(gUploadWindow, ID_UPLOAD_SUMMARY), summary);
     const bool longWait = !gUploadEditMode && included > ready &&
         job->stage == JobStage::Uploading &&
@@ -4961,6 +5128,9 @@ void DrawRenderSoftwareProfileDrawerItem(const DRAWITEMSTRUCT& item) {
     SelectObject(item.hDC, oldFont);
 }
 
+// Extra height of the settings window for the output folder of library jobs.
+constexpr int kConfigOutputHeight = 84;
+
 int ConfigContentRight(HWND window, int clientWidth) {
     (void)window;
     constexpr int margin = 24;
@@ -5006,10 +5176,17 @@ void LayoutConfigWindow(HWND window) {
                std::max(180, right - left), 34, TRUE);
     constexpr int submitWidth = 148;
     constexpr int cancelWidth = 116;
-    MoveWindow(GetDlgItem(window, ID_CONFIG_SUBMIT), right - submitWidth, 686,
+    int buttonTop = 686;
+    if (HWND output = GetDlgItem(window, ID_CONFIG_OUTPUT)) {
+        MoveWindow(output, left, 716, std::max(120, browseLeft - 10 - left), 34, TRUE);
+        MoveWindow(GetDlgItem(window, ID_CONFIG_OUTPUT_BROWSE), browseLeft, 716,
+                   browseWidth, 34, TRUE);
+        buttonTop += kConfigOutputHeight;
+    }
+    MoveWindow(GetDlgItem(window, ID_CONFIG_SUBMIT), right - submitWidth, buttonTop,
                submitWidth, 38, TRUE);
     MoveWindow(GetDlgItem(window, ID_CONFIG_CANCEL),
-               right - submitWidth - gap - cancelWidth, 686,
+               right - submitWidth - gap - cancelWidth, buttonTop,
                cancelWidth, 38, TRUE);
 }
 
@@ -5174,6 +5351,16 @@ LRESULT CALLBACK ConfigWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
             AddDialogControl(window, L"STATIC",
                 L"测试完成后任务会暂停；在任务列表右键选择“全速渲染”才会执行其余帧。",
                 SS_LEFT, 34, 642, 672, 28, 0);
+            if (job->Library()) {
+                gConfigOutputParent.clear();
+                AddDialogControl(window, L"STATIC", L"渲染输出", SS_LEFT,
+                                 24, 684, 200, 28, 0, gSemiboldFont);
+                AddDialogControl(window, L"EDIT", job->outputDirectory.c_str(),
+                                 ES_AUTOHSCROLL | ES_READONLY, 34, 716, 560, 34,
+                                 ID_CONFIG_OUTPUT);
+                AddDialogControl(window, L"BUTTON", L"选择…", BS_OWNERDRAW,
+                                 620, 716, 86, 34, ID_CONFIG_OUTPUT_BROWSE);
+            }
             AddDialogControl(window, L"BUTTON", L"取消", BS_OWNERDRAW,
                              430, 686, 116, 38, ID_CONFIG_CANCEL);
             AddDialogControl(window, L"BUTTON", L"开始测试渲染", BS_OWNERDRAW,
@@ -5260,6 +5447,24 @@ LRESULT CALLBACK ConfigWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                     SetWindowTextW(GetDlgItem(window, ID_CONFIG_PROFILE_PATH), path.c_str());
                 return 0;
             }
+            if (id == ID_CONFIG_OUTPUT_BROWSE) {
+                const auto job = FindJob(gConfigJobId);
+                if (!job) return 0;
+                const std::wstring selected = ChooseFolder(
+                    L"选择这个任务的输出位置；会在里面为任务新建一个文件夹",
+                    gConfigOutputParent.empty() ? job->outputDirectory.parent_path()
+                                                : gConfigOutputParent);
+                if (selected.empty()) return 0;
+                const fs::path planned = gApp->PlannedOutputDirectory(*job, selected);
+                if (planned.empty()) {
+                    ShowInternalNotice(L"请选择 NAS 上的文件夹",
+                                       L"渲染输出需要放在 NAS 上，其他电脑才能写入：" + selected);
+                    return 0;
+                }
+                gConfigOutputParent = selected;
+                SetWindowTextW(GetDlgItem(window, ID_CONFIG_OUTPUT), planned.c_str());
+                return 0;
+            }
             if (id == ID_CONFIG_PROFILE_SAVE) {
                 std::wstring error;
                 if (!SaveRenderSoftwareProfileFromWindow(window, error))
@@ -5280,7 +5485,8 @@ LRESULT CALLBACK ConfigWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                     DialogInt(window, ID_CONFIG_END, 1),
                     DialogInt(window, ID_CONFIG_STEP, 1),
                     static_cast<size_t>(std::max(0, DialogInt(window, ID_CONFIG_PACKAGE, 5))),
-                    Text(GetDlgItem(window, ID_CONFIG_TEST_FRAMES)), error);
+                    Text(GetDlgItem(window, ID_CONFIG_TEST_FRAMES)), error,
+                    gConfigOutputParent);
                 if (!ok) {
                     ShowInternalNotice(L"无法开始测试", error);
                     return 0;
@@ -5361,6 +5567,7 @@ LRESULT CALLBACK ConfigWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                 gConfigProfileDrawer = nullptr;
             }
             gConfigWindow = nullptr;
+            gConfigOutputParent.clear();
             gConfigJobId.clear();
             gConfigProfileId.clear();
             gConfigProfileEditing = false;
@@ -5413,8 +5620,9 @@ void ShowConfigWindow(const std::string& jobId) {
     gConfigWindow = CreateWindowExW(
         WS_EX_APPWINDOW, L"RenderMeshSubmitConfig", L"RenderMesh · 渲染参数设置",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 780, 790, gWindow, nullptr,
-        GetModuleHandleW(nullptr), nullptr);
+        CW_USEDEFAULT, CW_USEDEFAULT, 780,
+        FindJob(jobId).value_or(RenderJob{}).Library() ? 790 + kConfigOutputHeight : 790,
+        gWindow, nullptr, GetModuleHandleW(nullptr), nullptr);
     CenterOwnedWindow(gConfigWindow, gWindow);
     ShowWindow(gConfigWindow, SW_SHOW);
     UpdateWindow(gConfigWindow);
@@ -5504,61 +5712,68 @@ void BuildUi() {
 
     // 设置页
     PageControl(3, Label(L"设置", 248, 24, 250, 36, 0, gTitleFont));
-    PageControl(3, Label(L"电脑名称", 270, 100, 155, 24));
+    PageControl(3, Label(L"电脑名称", 270, 94, 155, 24));
     PageControl(3, AddControl(L"EDIT", L"", ES_AUTOHSCROLL,
-                              445, 96, 650, 30, ID_NODE_NAME));
-    PageControl(3, Label(L"无操作后闲置（秒）", 270, 154, 165, 24));
+                              445, 90, 650, 30, ID_NODE_NAME));
+    PageControl(3, Label(L"无操作后闲置（秒）", 270, 140, 165, 24));
     PageControl(3, AddControl(L"EDIT", L"180", ES_NUMBER,
-                              445, 150, 650, 30, ID_IDLE_SECONDS));
-    PageControl(3, Label(L"外观", 270, 208, 155, 24));
+                              445, 136, 650, 30, ID_IDLE_SECONDS));
+    PageControl(3, Label(L"外观", 270, 186, 155, 24));
     PageControl(3, AddControl(L"BUTTON", L"跟随系统", BS_OWNERDRAW,
-                              445, 204, 650, 32, ID_THEME));
-    PageControl(3, Label(L"当点击关闭时", 270, 262, 155, 24));
+                              445, 182, 650, 32, ID_THEME));
+    PageControl(3, Label(L"当点击关闭时", 270, 234, 155, 24));
     HWND closeBehavior = PageControl(3, AddControl(
         L"BUTTON", L"每次询问", BS_OWNERDRAW,
-        445, 258, 650, 32, ID_CLOSE_BEHAVIOR));
+        445, 230, 650, 32, ID_CLOSE_BEHAVIOR));
     SetPropW(closeBehavior, kDropdownAffordanceProperty, reinterpret_cast<HANDLE>(1));
-    PageControl(3, Label(L"系统启动", 270, 320, 155, 24));
+    PageControl(3, Label(L"系统启动", 270, 284, 155, 24));
     PageControl(3, AddControl(
         L"BUTTON", L"开机自动启动", BS_OWNERDRAW | WS_CLIPSIBLINGS,
-        445, 312, 650, 40, ID_AUTO_START));
-    PageControl(3, Label(L"启动方式", 270, 374, 155, 24));
+        445, 276, 650, 40, ID_AUTO_START));
+    PageControl(3, Label(L"启动方式", 270, 330, 155, 24));
     PageControl(3, AddControl(
         L"BUTTON", L"自启时静默运行", BS_OWNERDRAW | WS_CLIPSIBLINGS,
-        445, 366, 650, 40, ID_SILENT_AUTO_START));
+        445, 322, 650, 40, ID_SILENT_AUTO_START));
     HWND silentInfo = PageControl(3, AddControl(
         L"STATIC", L"\u24D8", SS_CENTER | SS_NOTIFY | WS_CLIPSIBLINGS,
-        588, 374, 24, 24, ID_SILENT_AUTO_START_INFO, gFont));
+        588, 330, 24, 24, ID_SILENT_AUTO_START_INFO, gFont));
     gSilentAutoStartTooltip = CreateTooltip(
         gWindow, silentInfo,
         L"程序随 Windows 启动后在后台运行，不显示程序面板；"
         L"手动打开 RenderMesh 时仍显示主界面。");
-    PageControl(3, Label(L"版本信息", 270, 438, 155, 24));
+    PageControl(3, Label(L"版本信息", 270, 382, 155, 24));
     const std::wstring versionText =
         L"当前版本  " + Utf8ToWide(kRenderMeshAppVersion);
-    PageControl(3, Label(versionText.c_str(), 445, 430, 420, 36,
+    PageControl(3, Label(versionText.c_str(), 445, 374, 420, 36,
                          ID_CURRENT_VERSION));
     PageControl(3, AddControl(
         L"BUTTON", L"检查更新", BS_OWNERDRAW,
-        920, 428, 175, 36, ID_CHECK_UPDATE));
-    PageControl(3, Label(L"Blender 版本", 270, 492, 155, 24));
+        920, 372, 175, 36, ID_CHECK_UPDATE));
+    PageControl(3, Label(L"Blender 版本", 270, 428, 155, 24));
     PageControl(3, AddControl(
         L"BUTTON", L"安装 / 切换 Blender 版本", BS_OWNERDRAW,
-        445, 482, 650, 40, ID_INSTALL_BLENDER));
-    PageControl(3, Label(L"Blender 路径", 270, 550, 155, 24));
+        445, 418, 650, 40, ID_INSTALL_BLENDER));
+    PageControl(3, Label(L"Blender 路径", 270, 474, 155, 24));
     PageControl(3, AddControl(
         L"EDIT", L"", ES_AUTOHSCROLL | ES_READONLY,
-        445, 542, 500, 36, ID_BLENDER_PATH));
+        445, 466, 500, 36, ID_BLENDER_PATH));
     PageControl(3, AddControl(
         L"BUTTON", L"手动指定…", BS_OWNERDRAW,
-        955, 542, 140, 36, ID_BROWSE_BLENDER));
-    PageControl(3, Label(L"工程存储", 270, 608, 155, 24));
+        955, 466, 140, 36, ID_BROWSE_BLENDER));
+    PageControl(3, Label(L"工程存储", 270, 520, 155, 24));
     PageControl(3, AddControl(
         L"EDIT", L"", ES_AUTOHSCROLL | ES_READONLY,
-        445, 600, 500, 36, ID_PROJECT_STORAGE_PATH));
+        445, 512, 500, 36, ID_PROJECT_STORAGE_PATH));
     PageControl(3, AddControl(
         L"BUTTON", L"更改位置…", BS_OWNERDRAW,
-        955, 600, 140, 36, ID_CHANGE_PROJECT_STORAGE));
+        955, 512, 140, 36, ID_CHANGE_PROJECT_STORAGE));
+    PageControl(3, Label(L"渲染输出", 270, 564, 155, 24, ID_LABEL_OUTPUT_LOCATION));
+    PageControl(3, AddControl(
+        L"EDIT", L"", ES_AUTOHSCROLL | ES_READONLY,
+        445, 556, 500, 36, ID_OUTPUT_LOCATION));
+    PageControl(3, AddControl(
+        L"BUTTON", L"更改位置…", BS_OWNERDRAW,
+        955, 556, 140, 36, ID_CHANGE_OUTPUT_LOCATION));
 
     // 所有页面共享的单一状态栏。任务预检、连接与设置反馈都在这里显示。
     Label(L"就绪", 250, 748, 890, 34, ID_PREFLIGHT, gFont,
@@ -6073,7 +6288,8 @@ RECT InternalDialogCardRect(HWND window) {
     const int width = std::min(620, std::max(420, static_cast<int>(client.right) - 64));
     const int height = gInternalDialogMode == InternalDialogMode::PreflightWarningOverride
         ? 390 : gInternalDialogMode == InternalDialogMode::CloseBehavior
-            ? 340 : gInternalDialogMode == InternalDialogMode::BlenderMissing
+            ? 340 : gInternalDialogMode == InternalDialogMode::StorageSetup
+            ? 420 : gInternalDialogMode == InternalDialogMode::BlenderMissing
                 ? 370 : gInternalDialogMode == InternalDialogMode::BlenderVersionPicker
                     ? 390 : (gInternalDialogMode != InternalDialogMode::Notice ? 310 : 250);
     const int left = (client.right - width) / 2;
@@ -6092,6 +6308,10 @@ void LayoutInternalDialog(HWND window) {
         ShowWindow(cancel, SW_HIDE);
         MoveWindow(confirm, card.right - 154, buttonTop, 124, 40, TRUE);
         if (remember) ShowWindow(remember, SW_HIDE);
+    } else if (gInternalDialogMode == InternalDialogMode::StorageSetup) {
+        ShowWindow(cancel, SW_SHOW);
+        MoveWindow(cancel, card.right - 400, buttonTop, 160, 40, TRUE);
+        MoveWindow(confirm, card.right - 230, buttonTop, 200, 40, TRUE);
     } else if (gInternalDialogMode == InternalDialogMode::CloseBehavior) {
         ShowWindow(cancel, SW_SHOW);
         MoveWindow(cancel, card.right - 430, buttonTop, 190, 40, TRUE);
@@ -6285,6 +6505,11 @@ void SetWorkflowProgressStage(WorkflowProgressStage stage) {
             gWorkflowProgressTitle = L"正在迁移工程存储";
             gWorkflowProgressDetail = L"复制并校验任务工程、缓存与中间文件";
             gWorkflowProgressPercent = gStorageMigrationPercent.load();
+            break;
+        case WorkflowProgressStage::ConnectingLibrary:
+            gWorkflowProgressTitle = L"正在连接 NAS 共享库";
+            gWorkflowProgressDetail = L"检查文件夹、读写权限和剩余空间";
+            gWorkflowProgressPercent = 50;
             break;
     }
     if (gWorkflowProgressOverlay && IsWindow(gWorkflowProgressOverlay)) {
@@ -6692,6 +6917,62 @@ bool SaveInstalledBlenderProfile(const BlenderInstallResult& result,
     return gApp->UpdateConfig(std::move(config), error);
 }
 
+// Asks once where projects are stored. Computers that already have settings
+// of an earlier release keep the local mode and are not asked.
+void ShowStorageSetup() {
+    ShowInternalDialog(
+        InternalDialogMode::StorageSetup, L"工程放在哪里？", L"",
+        L"公司 NAS 模式（多人协作推荐）\n"
+        L"工程只在 NAS 上存一份，每台电脑直接从 NAS 打开渲染，成片也写到 NAS，"
+        L"不占用本机硬盘。公司里的每台电脑都要选择同一个文件夹。\n\n"
+        L"本地模式\n"
+        L"工程复制到每台参与渲染的电脑，成片写回提交工程的电脑。没有 NAS 时使用。\n\n"
+        L"以后可以在“设置 → 工程存储”里更改。");
+}
+
+bool MaybeShowStorageSetup() {
+    if (!gApp || !gApp->GetConfig().storageMode.empty() || gStorageSetupPostponed ||
+        !gUiMetricsReport.empty())
+        return false;
+    if (gInternalDialog || gWorkflowProgressOverlay || gJobOperationRunning.load() ||
+        !IsWindowVisible(gWindow))
+        return true;
+    ShowStorageSetup();
+    return true;
+}
+
+// Lets the user pick the NAS folder and connects to it in the background,
+// because Windows can wait a long time for a server that does not answer.
+void ChooseSharedLibrary() {
+    if (!gApp || gJobOperationRunning.load() || gPreflightRunning.load()) {
+        ShowInternalNotice(L"暂时无法更改存储位置",
+                           L"请等待当前工程读取或文件操作完成后再更改。");
+        return;
+    }
+    const std::wstring selected = ChooseFolder(
+        L"选择 NAS 上的文件夹，作为公司共用的 RenderMesh 共享库",
+        gApp->GetConfig().sharedLibraryChosen);
+    if (selected.empty()) return;
+    if (gJobOperation.joinable()) gJobOperation.join();
+    gJobOperationCancel = false;
+    gJobOperationRunning = true;
+    ShowWorkflowProgress(WorkflowProgressStage::ConnectingLibrary);
+    gJobOperation = std::thread([folder = fs::path(selected)] {
+        auto* result = new JobOperationResult;
+        result->kind = JobOperationKind::LibrarySetup;
+        result->ok = gApp->ConfigureLibrary(folder, result->message);
+        if (result->ok)
+            result->message += L"\n\n其他电脑也请选择同一个文件夹。新任务的成片默认放在共享库的 "
+                               L"outputs 文件夹，可以在设置里更改，也可以按任务单独选择。";
+        {
+            std::scoped_lock lock(gJobOperationResultMutex);
+            delete gPendingJobOperationResult;
+            gPendingJobOperationResult = result;
+        }
+        if (!gUiShuttingDown.load()) PostMessageW(gWindow, WM_RM_JOB_OPERATION, 0, 0);
+    });
+}
+
 void MaybeShowBlenderInstallPrompt() {
     if (gBlenderInstallPromptShown || gBlenderInstallRunning.load() || !gApp ||
         !gUiMetricsReport.empty() || gInternalDialog || gWorkflowProgressOverlay ||
@@ -6851,6 +7132,8 @@ LRESULT CALLBACK InternalDialogProc(HWND window, UINT message, WPARAM wParam,
                     ? L"跳过本次"
                     : gInternalDialogMode == InternalDialogMode::BlenderMissing
                         ? L"暂不安装"
+                    : gInternalDialogMode == InternalDialogMode::StorageSetup
+                        ? L"使用本地模式"
                     : gInternalDialogMode == InternalDialogMode::CloseBehavior
                         ? L"直接退出" : L"取消",
                 ID_INTERNAL_CANCEL);
@@ -6869,6 +7152,8 @@ LRESULT CALLBACK InternalDialogProc(HWND window, UINT message, WPARAM wParam,
                                     ? L"立即安装"
                                 : gInternalDialogMode == InternalDialogMode::BlenderVersionPicker
                                     ? L"选择并下载"
+                                : gInternalDialogMode == InternalDialogMode::StorageSetup
+                                    ? L"选择 NAS 文件夹…"
                                 : gInternalDialogMode == InternalDialogMode::CloseBehavior
                                     ? L"最小化到系统托盘" : L"知道了",
                 ID_INTERNAL_CONFIRM);
@@ -6924,6 +7209,7 @@ LRESULT CALLBACK InternalDialogProc(HWND window, UINT message, WPARAM wParam,
             }
             LayoutInternalDialog(window);
             SetFocus(gInternalDialogMode == InternalDialogMode::Notice ||
+                     gInternalDialogMode == InternalDialogMode::StorageSetup ||
                      gInternalDialogMode == InternalDialogMode::CloseBehavior ||
                      gInternalDialogMode == InternalDialogMode::BlenderMissing
                 ? confirm
@@ -6981,6 +7267,7 @@ LRESULT CALLBACK InternalDialogProc(HWND window, UINT message, WPARAM wParam,
             const int iconY = card.top + 46;
             const bool informational =
                 gInternalDialogMode == InternalDialogMode::Notice ||
+                gInternalDialogMode == InternalDialogMode::StorageSetup ||
                 gInternalDialogMode == InternalDialogMode::UpdateAvailable ||
                 gInternalDialogMode == InternalDialogMode::BlenderMissing ||
                 gInternalDialogMode == InternalDialogMode::BlenderVersionPicker ||
@@ -7079,6 +7366,15 @@ LRESULT CALLBACK InternalDialogProc(HWND window, UINT message, WPARAM wParam,
                     PostMessageW(gWindow, WM_CLOSE, 0, 0);
                     return 0;
                 }
+                if (gInternalDialogMode == InternalDialogMode::StorageSetup) {
+                    CloseInternalDialog();
+                    std::wstring error;
+                    if (!gApp->UseLocalStorage(error))
+                        ShowInternalNotice(L"无法保存存储模式", error);
+                    LoadConfigIntoUi();
+                    SetStatusText(L"已选择本地模式；以后可以在“设置 → 工程存储”里切换到 NAS。");
+                    return 0;
+                }
                 if (gInternalDialogMode == InternalDialogMode::UpdateAvailable &&
                     gPendingUpdateOffer) {
                     gSkippedUpdateVersion = gPendingUpdateOffer->version;
@@ -7093,6 +7389,12 @@ LRESULT CALLBACK InternalDialogProc(HWND window, UINT message, WPARAM wParam,
                     return 0;
                 }
                 const InternalDialogMode mode = gInternalDialogMode;
+                if (mode == InternalDialogMode::StorageSetup) {
+                    // Cancelling the folder dialog brings this question back.
+                    CloseInternalDialog();
+                    ChooseSharedLibrary();
+                    return 0;
+                }
                 if (mode == InternalDialogMode::BlenderMissing) {
                     const bool configureOptix = gBlenderInstallNvidiaAvailable &&
                         SendMessageW(GetDlgItem(window, ID_INTERNAL_REMEMBER),
@@ -7177,6 +7479,8 @@ LRESULT CALLBACK InternalDialogProc(HWND window, UINT message, WPARAM wParam,
             break;
         case WM_KEYDOWN:
             if (wParam == VK_ESCAPE) {
+                if (gInternalDialogMode == InternalDialogMode::StorageSetup)
+                    gStorageSetupPostponed = true;
                 CloseInternalDialog();
                 return 0;
             }
@@ -9732,7 +10036,12 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     ShowCloseBehaviorSelectionMenu();
                     break;
                 case ID_CHANGE_PROJECT_STORAGE:
-                    StartProjectStorageMigration();
+                    if (gSettingsDirty && !SaveSettings()) break;
+                    ShowStorageMenu();
+                    break;
+                case ID_CHANGE_OUTPUT_LOCATION:
+                    if (gSettingsDirty && !SaveSettings()) break;
+                    ChooseOutputLocation();
                     break;
                 case ID_CONNECT_MANUAL:
                     ConnectManualPeer();
@@ -9841,8 +10150,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (gRefreshQueued.exchange(false)) KillTimer(window, TIMER_BURST_REFRESH);
                 ++gHeartbeatTimerRefreshCount;
                 RefreshLists();
-                MaybeShowLanUpdateOffer();
-                MaybeShowBlenderInstallPrompt();
+                if (!MaybeShowStorageSetup()) {
+                    MaybeShowLanUpdateOffer();
+                    MaybeShowBlenderInstallPrompt();
+                }
             } else if (wParam == TIMER_BURST_REFRESH) {
                 KillTimer(window, TIMER_BURST_REFRESH);
                 gRefreshQueued = false;
@@ -9966,6 +10277,15 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     SetStatusText(result->message);
                     ShowInternalNotice(
                         result->ok ? L"工程存储迁移完成" : L"工程存储迁移失败",
+                        result->message);
+                    return 0;
+                } else if (result->kind == JobOperationKind::LibrarySetup) {
+                    CloseWorkflowProgress();
+                    LoadConfigIntoUi();
+                    RefreshLists();
+                    SetStatusText(result->message);
+                    ShowInternalNotice(
+                        result->ok ? L"公司 NAS 模式已启用" : L"无法使用这个 NAS 文件夹",
                         result->message);
                     return 0;
                 }
@@ -10687,6 +11007,7 @@ bool ParseDeveloperArgument(DeveloperCommand& command, LPWSTR* arguments,
     else if (arg == L"--preview-config-drawer") gPreviewConfigWindow = gPreviewConfigDrawer = true;
     else if (arg == L"--preview-drop-overlay") gPreviewDropOverlay = true;
     else if (arg == L"--preview-blender-missing") gPreviewBlenderMissing = true;
+    else if (arg == L"--preview-storage-setup") gPreviewStorageSetup = true;
     else if (!hasValue) return false;
     else if (arg == L"--report") command.report = arguments[++index];
     else if (arg == L"--blender") command.blenderOverride = arguments[++index];
@@ -11144,6 +11465,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         ShowWindow(gWindow, show);
     }
     UpdateWindow(gWindow);
+    if (gPreviewStorageSetup) ShowStorageSetup();
     if (gPreviewBlenderMissing) {
         gBlenderInstallPromptShown = true;
         gBlenderInstallNvidiaAvailable = true;
