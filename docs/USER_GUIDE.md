@@ -1,6 +1,6 @@
 # RenderMesh 使用指南
 
-适用于 **0.3.0-nas.1 / Windows x64**。命令行操作见 [CLI 指南](CLI.md)，下载见 [Releases](https://github.com/FELIXDAD/RenderMesh/releases/latest)。
+适用于 **0.3.0-nas.1 / Windows x64**。命令行操作见 [CLI 指南](CLI.md)，下载见 [0.3.0-nas.1 预发布版](https://github.com/FELIXDAD/RenderMesh/releases/tag/v0.3.0-nas.1)。
 
 ## 1. 认识三个名称
 
@@ -12,7 +12,7 @@
 
 ## 2. 安装和首次启动
 
-1. 下载 `RenderMesh-Windows-x64-0.3.0.zip`。
+1. 下载 `RenderMesh-Windows-x64-0.3.0-nas.1.zip`。
 2. 解压到可写的固定目录，例如 `D:\Apps\RenderMesh`。不要直接在 ZIP 内运行。
 3. 双击 `RenderMesh.exe`。
 4. 如果 Windows 询问网络权限，允许实际使用的专用网络或域网络。
@@ -166,7 +166,7 @@ shot010/
 
 ## 9. 更新
 
-从 [Releases](https://github.com/FELIXDAD/RenderMesh/releases/latest) 下载新版本。停止任务并退出 RenderMesh 后，替换程序文件。保留数据目录。
+从 [Releases](https://github.com/FELIXDAD/RenderMesh/releases) 下载新版本。停止任务并退出 RenderMesh 后，替换程序文件。保留数据目录。
 
 同一匹配组内的节点也可以发现其他已认证节点上的新版本。看到更新提示后选择“立即更新”，程序会校验、替换并重启。局域网更新依赖对同组电脑的信任。
 
