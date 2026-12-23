@@ -2084,6 +2084,10 @@ struct NodeApp::Impl {
     std::mutex callbackMutex;
     std::function<void()> changed;
     HostHooks hooks;
+    const CompanyDefaults company = ReadCompanyDefaults();
+    mutable std::mutex companyMutex;
+    std::wstring companyProblem;
+    std::atomic<bool> companyNews = false;
 
     HostHooks Hooks() {
         std::scoped_lock lock(callbackMutex);
@@ -2206,7 +2210,25 @@ struct NodeApp::Impl {
         auto nextNodeRecord = std::chrono::steady_clock::time_point{};
         auto nextSweep = std::chrono::steady_clock::time_point{};
         auto nextMirror = std::chrono::steady_clock::time_point{};
+        auto nextCompanyAttempt = std::chrono::steady_clock::time_point{};
         while (!stopRequested.load()) {
+            // A new computer connects to the library of its company. The NAS
+            // can be late after the start of Windows, so try again.
+            if (company.Present() && owner->GetConfig().storageMode.empty() &&
+                std::chrono::steady_clock::now() >= nextCompanyAttempt) {
+                const std::wstring before = owner->CompanyLibraryProblem();
+                std::wstring message;
+                if (owner->ConnectCompanyLibrary(message, true)) {
+                    LogInfo("connected to the company library without a question");
+                    companyNews = true;
+                    if (const HostHooks host = Hooks(); host.settingsChanged)
+                        host.settingsChanged();
+                } else if (message != before) {
+                    LogWarning("company library not connected: " + WideToUtf8(message));
+                    Notify();
+                }
+                nextCompanyAttempt = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            }
             const Config config = owner->GetConfig();
             LibraryStatus next;
             if (config.UsesLibrary()) {
@@ -3454,7 +3476,9 @@ struct NodeApp::Impl {
             const std::string mode = body.value("mode", "");
             const fs::path folder = Utf8ToWide(body.value("folder", ""));
             std::wstring message;
-            const bool ok = mode == "nas" ? owner->ConfigureLibrary(folder, message)
+            const bool ok = mode == "nas" && folder.empty()
+                    ? owner->ConnectCompanyLibrary(message)
+                : mode == "nas" ? owner->ConfigureLibrary(folder, message)
                 : mode == "local" ? owner->UseLocalStorage(message)
                 : mode == "output" ? owner->SetDefaultOutput(folder, message) : false;
             if (!ok)
@@ -3463,7 +3487,10 @@ struct NodeApp::Impl {
             const Config config = owner->GetConfig();
             reply(response, {{"ok", true},
                              {"storage_mode", config.UsesLibrary() ? "nas" : "local"},
-                             {"library", libraryJson(config)}});
+                             {"library", libraryJson(config)},
+                             {"company_library", WideToUtf8(company.library.wstring())},
+                             {"company_library_error",
+                              WideToUtf8(owner->CompanyLibraryProblem())}});
         });
         // Tests the active library, or a folder before it is selected.
         server.Post("/v5/local/storage-check", [=, this](const http::Request& request,
@@ -3833,6 +3860,8 @@ struct NodeApp::Impl {
                     {"assigned", workerAssigned.load()},
                     {"storage_mode", config.UsesLibrary() ? "nas" : "local"},
                     {"library", libraryJson(config)},
+                    {"company_library", WideToUtf8(company.library.wstring())},
+                    {"company_library_error", WideToUtf8(owner->CompanyLibraryProblem())},
                 }},
                 {"peers", std::move(peerRows)},
             });
@@ -8283,6 +8312,48 @@ bool NodeApp::UpdateConfig(Config config, std::wstring& error) {
 }
 
 bool NodeApp::ConfigureLibrary(const fs::path& folder, std::wstring& result) {
+    if (!SelectLibrary(folder, false, result)) return false;
+    if (Running()) impl_->AwaitLibrary();
+    return true;
+}
+
+const CompanyDefaults& NodeApp::Company() const { return impl_->company; }
+
+std::wstring NodeApp::CompanyLibraryProblem() const {
+    if (!GetConfig().storageMode.empty()) return {};
+    std::scoped_lock lock(impl_->companyMutex);
+    return impl_->companyProblem;
+}
+
+bool NodeApp::TakeCompanyLibraryNews() { return impl_->companyNews.exchange(false); }
+
+bool NodeApp::ConnectCompanyLibrary(std::wstring& result, bool automatic) {
+    const CompanyDefaults& company = impl_->company;
+    result.clear();
+    bool ok = false;
+    LibraryFolderCheck check;
+    if (company.library.empty()) {
+        result = company.error.empty()
+            ? std::wstring(L"程序旁边没有公司配置文件 ") + kCompanyFileName +
+                L"，请写上共享库的路径"
+            : company.error;
+    } else if (CheckLibraryFolder(company.library, check, result)) {
+        // A wrong path must not become a second library.
+        if (check.libraryId.empty())
+            result = L"这个文件夹不是 RenderMesh 共享库，可能被移动过，或配置文件里的路径写错了：" +
+                check.path.wstring();
+        else if (automatic)
+            ok = SelectLibrary(company.library, true, result);
+        else
+            ok = ConfigureLibrary(company.library, result);
+    }
+    std::scoped_lock lock(impl_->companyMutex);
+    impl_->companyProblem = ok ? std::wstring{} : result;
+    return ok;
+}
+
+bool NodeApp::SelectLibrary(const fs::path& folder, bool newComputerOnly,
+                            std::wstring& result) {
     Config config = GetConfig();
     SharedLibrary library;
     if (!OpenOrCreateLibrary(folder, config.nodeName, library, result)) return false;
@@ -8292,6 +8363,10 @@ bool NodeApp::ConfigureLibrary(const fs::path& folder, std::wstring& result) {
     }
     // Opening the library took a while; do not undo settings changed meanwhile.
     config = GetConfig();
+    if (newComputerOnly && !config.storageMode.empty()) {
+        result = L"存储方式已经由用户选择";
+        return false;
+    }
     if (config.sharedLibraryId != library.id) config.defaultOutputPath.clear();
     config.storageMode = "nas";
     config.sharedLibraryPath = library.root;
@@ -8300,7 +8375,6 @@ bool NodeApp::ConfigureLibrary(const fs::path& folder, std::wstring& result) {
     if (!UpdateConfig(std::move(config), result)) return false;
     LogInfo("NAS library selected; path=" + WideToUtf8(library.root.wstring()) +
             "; id=" + library.id);
-    if (Running()) impl_->AwaitLibrary();
     result = L"已使用公司 NAS 模式，共享库：" + library.root.wstring();
     return true;
 }

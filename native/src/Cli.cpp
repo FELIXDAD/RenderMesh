@@ -264,7 +264,7 @@ RenderMesh.exe update install [--json]
   "install" downloads the program, verifies it, and starts RenderMesh again.
   If the new version does not start, the old version comes back.
   Stop the frames that render on this computer before you install.
-  A version with a suffix, for example "0.3.0-nas.1", does not take updates.
+  A version with a suffix, for example "0.3.0-nas.2", does not take updates.
 )"},
     {"contributions", R"(RenderMesh.exe contributions [--json]
 RenderMesh.exe contributions clear <package-id>|all [--json]
@@ -348,7 +348,7 @@ RenderMesh.exe contributions clear <package-id>|all [--json]
   the output folders of the project.
 )"},
     {"storage", R"(RenderMesh.exe storage [--json]
-RenderMesh.exe storage nas <folder> [--json]
+RenderMesh.exe storage nas [<folder>] [--json]
 RenderMesh.exe storage output [<folder>] [--json]
 RenderMesh.exe storage local [--json]
 RenderMesh.exe storage check [<folder>] [--json]
@@ -360,6 +360,8 @@ RenderMesh.exe storage move <folder> [--json]
                         a drive letter or the form \\server\share\folder.
                         If the folder contains other files, RenderMesh uses its
                         subfolder "RenderMesh".
+  storage nas           Use the library of the file RenderMesh.company.ini next
+                        to the program. This never creates a library.
   storage output <folder>  Write the images of new jobs below this NAS folder.
                         Without a folder, use "outputs" in the shared library.
   storage local         Copy projects to the computers, without a NAS.
@@ -598,7 +600,12 @@ std::string JobText(const json& job, bool frames) {
 }
 
 std::string StorageText(const json& values) {
-    if (values.value("storage_mode", "local") != "nas") return "Mode:       local\n";
+    std::string company = values.value("company_library", "");
+    if (!company.empty()) company = "Company:    " + company + "\n";
+    if (const std::string error = values.value("company_library_error", ""); !error.empty())
+        company += "Problem:    " + error + "\n";
+    if (values.value("storage_mode", "local") != "nas")
+        return "Mode:       local\n" + company;
     const json library = values.value("library", json::object());
     const std::string message = library.value("message", "");
     return "Mode:       NAS library\n"
@@ -607,7 +614,7 @@ std::string StorageText(const json& values) {
             (message.empty() ? "" : " - " + message) + "\n" +
         "Free space: " + std::to_string(library.value("free_bytes", uint64_t{0}) >> 30) +
             " GiB\n" +
-        "Images:     " + library.value("default_output", "") + "\n";
+        "Images:     " + library.value("default_output", "") + "\n" + company;
 }
 
 std::string PeerLine(const json& peer) {
@@ -737,7 +744,7 @@ int Storage(const Arguments& arguments, Reporter& reporter, LocalNode& node, Out
     if (mode == "move" && words.size() == 2)
         return StorageMove(arguments, reporter, node, output);
     const bool valid = words.empty() || (mode == "local" && words.size() == 1) ||
-        (mode == "nas" && words.size() == 2) || (mode == "output" && words.size() <= 2);
+        (mode == "nas" && words.size() <= 2) || (mode == "output" && words.size() <= 2);
     if (!valid)
         return reporter.Failure(kExitUsage, "The arguments are not correct. Run "
                                 "\"RenderMesh.exe help storage\".");
@@ -756,7 +763,9 @@ int Storage(const Arguments& arguments, Reporter& reporter, LocalNode& node, Out
         return reporter.Failure(kExitFailed, reply.value("error", "The operation failed."));
     const json& values = words.empty() ? reply["node"] : reply;
     const json result = {{"storage_mode", values.value("storage_mode", "local")},
-                         {"library", values.value("library", json::object())}};
+                         {"library", values.value("library", json::object())},
+                         {"company_library", values.value("company_library", "")},
+                         {"company_library_error", values.value("company_library_error", "")}};
     return reporter.Success(result, StorageText(result));
 }
 

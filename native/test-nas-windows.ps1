@@ -30,6 +30,7 @@ $background = [ordered]@{
     'nas-outage' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
     'nas-outage-2' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
     'nas-outage-3' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
+    'company-library' = @($Python, @((Join-Path $native 'test-company-library.py'), $exe, $NasFolder, $LocalFolder))
     'cli-manual' = @($Python, @((Join-Path $native 'test-cli-manual.py'),
         (Join-Path $native 'build\test-901\RenderMesh-dev.exe'),
         (Join-Path $native 'build\test-902\RenderMesh-dev.exe'), $Blender, $NasFolder, $LocalFolder))
@@ -50,6 +51,9 @@ $desktop = [ordered]@{
     'nas-setup-ui' = @($shell, ((& $script 'test-nas-setup-ui.ps1') + @(
         '-DevExe', $dev, '-Blender', $Blender, '-NasFolder', $NasFolder, '-LocalFolder', $LocalFolder,
         '-ScreenshotFolder', (Join-Path $results 'screenshots'))))
+    # BM_CLICK is how accessibility and automation tools press a button.
+    'automation-ui' = @($Python, @((Join-Path $native 'take-manual-screenshots.py'), $dev, $Blender,
+        $NasFolder, $LocalFolder, (Join-Path $results 'manual'), '--automation'))
 }
 
 function Start-Check([string]$Name, $Command) {

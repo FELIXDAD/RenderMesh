@@ -371,8 +371,35 @@ private:
 
 }  // namespace
 
+std::wstring CheckCompanyDefaults() {
+    struct Case {
+        const char* text;
+        const wchar_t* library;
+    };
+    const Case cases[] = {
+        {"shared_library = \\\\nas\\media\\Farm\n", L"\\\\nas\\media\\Farm"},
+        {"\xEF\xBB\xBF# note\r\n[RenderMesh]\r\nshared_library=\"//nas/media/\xE5\xBA\x93\"\r\n",
+         L"\\\\nas\\media\\\u5E93"},
+        {"shared_library=Z:\\Farm", L"Z:\\Farm"},
+        {"", L""},
+        {"shared_library=\nother=1", L""},
+        {"shared_library=Farm", L""},
+        {"shared_library=\\\\nas\\media\\\xB9\xB2", L""},
+    };
+    for (const auto& value : cases) {
+        const CompanyDefaults result = ParseCompanyDefaults(value.text);
+        if (result.library.wstring() != value.library ||
+            result.error.empty() != (*value.library != 0))
+            return L"company file read as " + result.library.wstring() + L" / " + result.error;
+    }
+    if (ReadCompanyDefaults().Present())
+        return L"a company file is next to the test program";
+    return {};
+}
+
 bool RunLibrarySelfTest(const fs::path& root, std::wstring& report) {
     std::wstring error = CheckPaths();
+    if (error.empty()) error = CheckCompanyDefaults();
     if (error.empty()) {
         AllowLocalLibraryForSelfTest(true);
         error = TestFarm(root).Run();

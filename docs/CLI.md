@@ -1,6 +1,6 @@
 # 命令行指南
 
-适用于 RenderMesh 0.3.0-nas.1。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
+适用于 RenderMesh 0.3.0-nas.2。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
 
 这份手册已经编进程序，不用联网：`RenderMesh.exe -help` 显示全文，`RenderMesh.exe submit -help` 只看一个命令。
 
@@ -64,7 +64,7 @@ Start-Sleep -Seconds 5
 .\RenderMesh.exe storage nas "\\nas\media\RenderMesh" | Out-Host
 ```
 
-不用 NAS 时跳过上一步，保持本地模式即可。最后确认设置，并看看能否发现其他电脑：
+程序旁边有公司配置文件 `RenderMesh.company.ini` 时，新电脑启动后自动连接其中的共享库，可以跳过上一步。不用 NAS 时也跳过，保持本地模式即可。最后确认设置，并看看能否发现其他电脑：
 
 ```powershell
 .\RenderMesh.exe settings | Out-Host
@@ -402,7 +402,7 @@ $added = .\RenderMesh.exe profiles add --name "Blender 5.2" --path "C:\Program F
 
 ```text
 storage
-storage nas <folder>
+storage nas [<folder>]
 storage local
 storage output [<folder>]
 storage check [<folder>]
@@ -413,6 +413,7 @@ storage move <folder>
 | --- | --- |
 | 不带子命令 | 显示当前模式、共享库状态、剩余空间和默认输出位置 |
 | `nas <folder>` | 使用 NAS 上的文件夹作为共享库。公司里每台电脑选同一个。可以写盘符或 `\\服务器\共享\文件夹`；文件夹里已有其他内容时，使用其中的 `RenderMesh` 子文件夹 |
+| `nas` | 使用程序旁边的 `RenderMesh.company.ini` 里写的共享库。只连接已有的共享库，不会新建 |
 | `local` | 切换到本地模式。NAS 上的任务和成片保留 |
 | `output [<folder>]` | 新任务的默认输出位置，必须在 NAS 上。不写文件夹则恢复为共享库的 `outputs` |
 | `check [<folder>]` | 立即检查共享库的连接、读写权限和剩余空间，并列出用过它的电脑。写了文件夹就检查那个文件夹，不改设置 |
@@ -452,7 +453,7 @@ update install
 
 `update` 在同组电脑上查找更新的版本。`update install` 下载、校验、替换程序并按原来的方式重新启动，数据目录和 `serve` 方式不变；新版本启动失败会自动换回旧版本。安装前先让本机的渲染停下来。
 
-带后缀的版本（例如 `0.3.0-nas.1`）不参与局域网更新，要手动替换程序文件。
+带后缀的版本（例如 `0.3.0-nas.2`）不参与局域网更新，要手动替换程序文件。
 
 ```powershell
 .\RenderMesh.exe update | Out-Host
@@ -481,7 +482,7 @@ update install
 | `peers` | `peers`；`connect` 返回 `message` |
 | `settings` | `settings`：`name`、`share`、`idle_after_seconds`、`matching_id_set`、`pairing_pending`、`blender_path`、`active_profile`、`auto_start`、`silent_auto_start`、`project_storage`、`storage_mode`、`http_port`、`discovery_port`；加 `--show-matching-id` 时有 `matching_id` |
 | `profiles` | `profiles`：`id`、`name`、`software`、`path`、`active`；`add` 等操作另有 `id` |
-| `storage` | `storage_mode`（`nas` 或 `local`）、`library`：`path`、`id`、`state`、`message`、`free_bytes`、`default_output` |
+| `storage` | `storage_mode`（`nas` 或 `local`）、`company_library`（公司配置文件里的路径，没有时为空）、`company_library_error`（新电脑没有连上的原因）、`library`：`path`、`id`、`state`、`message`、`free_bytes`、`default_output` |
 | `storage check` | `path`、`library_id`、`free_bytes`、`computers`：`node_id`、`name`、`version`、`seen_at` |
 | `storage move` | `project_storage`、`message` |
 | `contributions` | `contributions`：`package_id`、`job_id`、`job_name`、`origin`、`frames`、`completed_frames`、`state`、`error`、`started_at`、`ended_at` |

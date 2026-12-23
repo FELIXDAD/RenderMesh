@@ -314,6 +314,7 @@ bool gPreviewBlenderMissing = false;
 bool gPreviewStorageSetup = false;
 // The first-run question was closed without an answer; ask again next time.
 bool gStorageSetupPostponed = false;
+bool gStorageSetupCompany = false;  // the question names the company library
 fs::path gConfigOutputParent;
 bool gDropOverlayVisible = false;
 class MainDropTarget;
@@ -2292,7 +2293,7 @@ void MaybeShowLanUpdateOffer();
 void StartLanUpdateDownload(const UpdateOffer& offer);
 void MaybeShowBlenderInstallPrompt();
 bool MaybeShowStorageSetup();
-void ChooseSharedLibrary();
+void ChooseSharedLibrary(bool company = false);
 void StartBlenderCatalogFetch(bool configureOptix);
 void StartBlenderInstall(const BlenderRelease& release, bool configureOptix);
 void StopBlenderInstallThread();
@@ -2856,7 +2857,7 @@ void ExecuteBulkJobContextCommand(UINT command, const std::vector<RenderJob>& jo
             L"批量删除作业",
             std::to_wstring(jobs.size()) + L" 个作业",
             L"将停止所有未完成帧，并删除所选作业的 RenderMesh 托管工程副本、"
-            L"渲染序列与远端缓存。原始 .blend 和已另存结果不会被删除。");
+            L"渲染序列与远端缓存。原始 .blend、NAS 上的成片和已另存结果不会被删除。");
         return;
     }
     if (command != ID_JOB_BULK_START_FULL) return;
@@ -3406,6 +3407,12 @@ void ShowStorageMenu() {
     if (!button) return;
     const bool nas = gApp->GetConfig().UsesLibrary();
     HMENU menu = CreatePopupMenu();
+    const fs::path company = gApp->Company().library;
+    const fs::path network = company.empty() ? company : ToNetworkPath(company).value_or(company);
+    if (!company.empty() &&
+        (!nas || _wcsicmp(network.c_str(),
+                          gApp->GetConfig().sharedLibraryPath.c_str()) != 0))
+        AppendMenuW(menu, MF_STRING, 4, L"连接公司默认共享库");
     AppendMenuW(menu, MF_STRING, 1,
                 nas ? L"更换 NAS 共享库…" : L"切换到公司 NAS 模式…");
     if (nas) AppendMenuW(menu, MF_STRING, 2, L"切换到本地模式");
@@ -3415,6 +3422,7 @@ void ShowStorageMenu() {
     GetWindowRect(button, &rect);
     const UINT command = TrackAndCloseContextMenu(gWindow, menu, rect.left, rect.bottom + 4);
     if (command == 1) DeferMenuAction([] { ChooseSharedLibrary(); });
+    if (command == 4) DeferMenuAction([] { ChooseSharedLibrary(true); });
     if (command == 2)
         DeferMenuAction([] {
             std::wstring error;
@@ -6766,8 +6774,11 @@ void ShowDeleteConfirmation(const RenderJob& job) {
     ShowInternalDialog(
         InternalDialogMode::DeleteConfirmation, L"删除作业",
         Utf8ToWide(job.name),
-        L"将停止所有未完成帧，删除 RenderMesh 托管的工程副本与渲染序列，"
-        L"并通知已接收任务的远端节点。\n\n原始 .blend 文件和已另存到用户目录的结果不会被删除。");
+        job.Library()
+            ? L"将停止所有未完成帧，删除任务记录和共享库里的工程副本，并通知参与的电脑。"
+              L"\n\n原工程、素材和 NAS 上的成片都不会被删除。"
+            : L"将停止所有未完成帧，删除 RenderMesh 托管的工程副本与渲染序列，"
+              L"并通知已接收任务的远端节点。\n\n原始 .blend 文件和已另存到用户目录的结果不会被删除。");
 }
 
 void ShowInternalNotice(std::wstring title, std::wstring body) {
@@ -6918,6 +6929,15 @@ bool SaveInstalledBlenderProfile(const BlenderInstallResult& result,
 // Asks once where projects are stored. Computers that already have settings
 // of an earlier release keep the local mode and are not asked.
 void ShowStorageSetup() {
+    gStorageSetupCompany = gApp && gApp->Company().Present();
+    if (gStorageSetupCompany) {
+        ShowInternalDialog(
+            InternalDialogMode::StorageSetup, L"还没有连接公司共享库", L"",
+            L"原因：" + gApp->CompanyLibraryProblem() + L"\n\n"
+            L"解决后点击“重新连接”。程序也会每 15 秒自动重试，连接成功后自动关闭这个窗口。\n\n"
+            L"以后可以在“设置 → 工程存储”里更改。");
+        return;
+    }
     ShowInternalDialog(
         InternalDialogMode::StorageSetup, L"工程放在哪里？", L"",
         L"公司 NAS 模式（多人协作推荐）\n"
@@ -6928,6 +6948,20 @@ void ShowStorageSetup() {
         L"以后可以在“设置 → 工程存储”里更改。");
 }
 
+// The node connected to the company library by itself. That can happen before
+// this window exists, so the heartbeat asks for the news too.
+void ShowCompanyLibraryNews() {
+    if (!gApp || gInternalDialog || gWorkflowProgressOverlay ||
+        !gApp->TakeCompanyLibraryNews())
+        return;
+    LoadConfigIntoUi();
+    const std::wstring library = gApp->GetConfig().sharedLibraryPath.wstring();
+    SetStatusText(L"已连接公司共享库 " + library);
+    if (IsWindowVisible(gWindow))
+        ShowInternalNotice(L"已连接公司共享库",
+                           library + L"\n不用再选择文件夹，可以直接提交工程。");
+}
+
 bool MaybeShowStorageSetup() {
     if (!gApp || !gApp->GetConfig().storageMode.empty() || gStorageSetupPostponed ||
         !gUiMetricsReport.empty())
@@ -6935,31 +6969,38 @@ bool MaybeShowStorageSetup() {
     if (gInternalDialog || gWorkflowProgressOverlay || gJobOperationRunning.load() ||
         !IsWindowVisible(gWindow))
         return true;
+    // The node connects to the company library by itself; ask when that failed.
+    if (gApp->Company().Present() && gApp->CompanyLibraryProblem().empty()) {
+        SetStatusText(L"正在连接公司共享库 " + gApp->Company().library.wstring());
+        return true;
+    }
     ShowStorageSetup();
     return true;
 }
 
-// Lets the user pick the NAS folder and connects to it in the background,
-// because Windows can wait a long time for a server that does not answer.
-void ChooseSharedLibrary() {
+// Connects to a library in the background, because Windows can wait a long
+// time for a server that does not answer. Without a folder it is the library of
+// the company; otherwise the user picks the folder.
+void ChooseSharedLibrary(bool company) {
     if (!gApp || gJobOperationRunning.load() || gPreflightRunning.load()) {
         ShowInternalNotice(L"暂时无法更改存储位置",
                            L"请等待当前工程读取或文件操作完成后再更改。");
         return;
     }
-    const std::wstring selected = ChooseFolder(
+    const std::wstring selected = company ? std::wstring{} : ChooseFolder(
         L"选择 NAS 上的文件夹，作为公司共用的 RenderMesh 共享库",
         gApp->GetConfig().sharedLibraryChosen);
-    if (selected.empty()) return;
+    if (selected.empty() && !company) return;
     if (gJobOperation.joinable()) gJobOperation.join();
     gJobOperationCancel = false;
     gJobOperationRunning = true;
     ShowWorkflowProgress(WorkflowProgressStage::ConnectingLibrary);
-    gJobOperation = std::thread([folder = fs::path(selected)] {
+    gJobOperation = std::thread([folder = fs::path(selected), company] {
         auto* result = new JobOperationResult;
         result->kind = JobOperationKind::LibrarySetup;
-        result->ok = gApp->ConfigureLibrary(folder, result->message);
-        if (result->ok)
+        result->ok = company ? gApp->ConnectCompanyLibrary(result->message)
+                             : gApp->ConfigureLibrary(folder, result->message);
+        if (result->ok && !company)
             result->message += L"\n\n其他电脑也请选择同一个文件夹。新任务的成片默认放在共享库的 "
                                L"outputs 文件夹，可以在设置里更改，也可以按任务单独选择。";
         {
@@ -7151,7 +7192,7 @@ LRESULT CALLBACK InternalDialogProc(HWND window, UINT message, WPARAM wParam,
                                 : gInternalDialogMode == InternalDialogMode::BlenderVersionPicker
                                     ? L"选择并下载"
                                 : gInternalDialogMode == InternalDialogMode::StorageSetup
-                                    ? L"选择 NAS 文件夹…"
+                                    ? gStorageSetupCompany ? L"重新连接" : L"选择 NAS 文件夹…"
                                 : gInternalDialogMode == InternalDialogMode::CloseBehavior
                                     ? L"最小化到系统托盘" : L"知道了",
                 ID_INTERNAL_CONFIRM);
@@ -7390,7 +7431,7 @@ LRESULT CALLBACK InternalDialogProc(HWND window, UINT message, WPARAM wParam,
                 if (mode == InternalDialogMode::StorageSetup) {
                     // Cancelling the folder dialog brings this question back.
                     CloseInternalDialog();
-                    ChooseSharedLibrary();
+                    ChooseSharedLibrary(gStorageSetupCompany);
                     return 0;
                 }
                 if (mode == InternalDialogMode::BlenderMissing) {
@@ -10148,6 +10189,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                 if (gRefreshQueued.exchange(false)) KillTimer(window, TIMER_BURST_REFRESH);
                 ++gHeartbeatTimerRefreshCount;
                 RefreshLists();
+                ShowCompanyLibraryNews();
                 if (!MaybeShowStorageSetup()) {
                     MaybeShowLanUpdateOffer();
                     MaybeShowBlenderInstallPrompt();
@@ -10255,6 +10297,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (gInternalDialog && gInternalDialogMode == InternalDialogMode::StorageSetup &&
                 !gApp->GetConfig().storageMode.empty())
                 CloseInternalDialog();
+            ShowCompanyLibraryNews();
             InvalidateRect(Item(ID_SHARE), nullptr, TRUE);
             RefreshLists();
             return 0;
@@ -10298,6 +10341,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     LoadConfigIntoUi();
                     RefreshLists();
                     SetStatusText(result->message);
+                    // The first-run question comes back and tells the reason.
+                    if (!result->ok && gStorageSetupCompany &&
+                        gApp->GetConfig().storageMode.empty())
+                        return 0;
                     ShowInternalNotice(
                         result->ok ? L"公司 NAS 模式已启用" : L"无法使用这个 NAS 文件夹",
                         result->message);

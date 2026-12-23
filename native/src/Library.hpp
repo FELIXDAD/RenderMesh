@@ -130,6 +130,23 @@ struct LibraryFolderCheck {
 bool CheckLibraryFolder(const fs::path& folder, LibraryFolderCheck& result,
                         std::wstring& error);
 
+// -------------------------------------------------------- company defaults
+
+inline constexpr wchar_t kCompanyFileName[] = L"RenderMesh.company.ini";
+
+// A studio can put this file next to the program:
+//   shared_library = \\server\share\folder
+// A new computer then connects to this library without a question. The file
+// never changes a computer that already has a storage mode.
+struct CompanyDefaults {
+    fs::path library;
+    std::wstring error;  // the file exists, but it cannot be used
+
+    bool Present() const { return !library.empty() || !error.empty(); }
+};
+CompanyDefaults ParseCompanyDefaults(std::string_view text);
+CompanyDefaults ReadCompanyDefaults();
+
 // ---------------------------------------------------------------- manifest
 
 struct FileStamp {

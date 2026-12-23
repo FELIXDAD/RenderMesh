@@ -10,6 +10,7 @@ Two isolated nodes run on this computer: the desktop program RENDER-01 and a nod
 without a window, RENDER-02. They use a new library below <nas folder>, new data
 folders below <local folder>, private ports and the matching ID of the examples.
 Needs an interactive desktop. The auto-start entry of Windows is not changed.
+New installations with and without the file RenderMesh.company.ini follow at the end.
 Next to each picture a .json file lists the controls with their positions, so that
 marks can be drawn on the picture later.
 """
@@ -348,14 +349,15 @@ def answers(folder):
                           capture_output=True, timeout=30).returncode == 0
 
 
-def start(folder, *arguments):
+def start(folder, *arguments, program=None):
     environment = dict(os.environ, TEMP=temporary, TMP=temporary, RENDERMESH_TEST_IDLE='1')
-    return subprocess.Popen([exe, *arguments, '--data-dir', folder], env=environment,
+    return subprocess.Popen([program or exe, *arguments, '--data-dir', folder], env=environment,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def desktop(folder, *arguments):
-    return start(folder, '--no-update-check', '--no-autostart-registration', *arguments)
+def desktop(folder, *arguments, program=None):
+    return start(folder, '--no-update-check', '--no-autostart-registration', *arguments,
+                 program=program)
 
 
 def job_named(folder, name):
@@ -377,21 +379,8 @@ def stop(process):
 
 
 def main():
-    # The question of a new installation.
-    ports = [free_port(), free_port(), free_port()]
+    ports = [free_port(), free_port()]
     discovery = random.randrange(40000, 49000)
-    first = configure(os.path.join(local, 'first'), storage_mode='', node_name='RENDER-01',
-                      http_port=ports[2], discovery_port=random.randrange(30000, 39000),
-                      blender_path=blender, theme='dark', close_behavior='exit',
-                      invite_code='246810')
-    process = desktop(first)
-    running.append(process)
-    window = window_of(process, MAIN)
-    wait_for(lambda: user32.GetDlgItem(window, DIALOG), 20, 'first-run question')
-    time.sleep(1.5)
-    save(window, 'setup')
-    stop(process)
-
     # Two connected computers with the same library.
     shared = dict(cluster_token=f'{random.getrandbits(128):032x}', invite_code='246810',
                   pairing_pending=False, discovery_port=discovery, share_enabled=True,
@@ -515,7 +504,72 @@ def main():
     frames = cli(origin, 'job', job['id'])['job']['frames']
     log('rendered by: ' + ', '.join(sorted({frame['node'] for frame in frames})))
     log('output folder: ' + job['output_directory'])
+    company()
     log('MANUAL_SCREENSHOTS_OK')
+
+
+def new_computer(name, company_library):
+    """A new installation: no settings yet, and the company file next to the program."""
+    folder = configure(os.path.join(local, name, 'data'), storage_mode='', node_name='RENDER-03',
+                       http_port=free_port(), discovery_port=random.randrange(30000, 39000),
+                       blender_path=blender, theme='dark', close_behavior='exit',
+                       invite_code='246810')
+    program = os.path.join(local, name, 'RenderMesh.exe')
+    shutil.copyfile(exe, program)
+    if company_library:
+        with open(os.path.join(local, name, 'RenderMesh.company.ini'), 'w',
+                  encoding='utf-8') as handle:
+            handle.write(f'shared_library = {company_library}\n')
+    process = desktop(folder, program=program)
+    running.append(process)
+    window = window_of(process, MAIN)
+    wait_for(lambda: user32.GetDlgItem(window, DIALOG), 60, 'the first message of ' + name)
+    time.sleep(1.5)
+    return folder, process, window
+
+
+def company():
+    # Without the file, a new computer asks.
+    _, process, window = new_computer('question', None)
+    save(window, 'setup')
+    stop(process)
+    # With the file, it connects without a question.
+    folder, process, window = new_computer('connected', library)
+    check_mode(folder, 'nas')
+    save(window, 'company-connected')
+    stop(process)
+    # The library is not there: the reason, then the answer "local mode".
+    away = library + '-later'
+    folder, process, window = new_computer('problem', away)
+    check_mode(folder, 'local')
+    save(window, 'company-problem')
+    click(user32.GetDlgItem(window, DIALOG), 601)
+    wait_for(lambda: not user32.GetDlgItem(window, DIALOG), 20, 'the question to close')
+    # The settings page connects later.
+    shutil.copytree(library, away, ignore=shutil.ignore_patterns('jobs', 'outputs', 'preflight'))
+    click(window, NAVIGATION['settings'])
+    time.sleep(1.5)
+    release = bring_to_front(window)
+    try:
+        click(window, 728)
+        menu = window_of(process, '#32768', 10)
+        time.sleep(0.6)
+        save(window, 'storage-menu', overlay=menu)
+        for key in (0x28, 0x0D):  # down, enter
+            user32.PostMessageW(menu, 0x0100, key, 0)
+            time.sleep(0.3)
+    finally:
+        release()
+    wait_for(lambda: user32.GetDlgItem(window, DIALOG), 60, 'the result of the menu')
+    check_mode(folder, 'nas')
+    log('the menu connected the company library')
+    stop(process)
+
+
+def check_mode(folder, expected):
+    mode = cli(folder, 'storage')['storage_mode']
+    if mode != expected:
+        raise SystemExit(f'FAILED: storage mode {mode}, expected {expected}')
 
 
 if __name__ == '__main__':

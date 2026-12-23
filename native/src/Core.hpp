@@ -33,7 +33,7 @@ using json = nlohmann::json;
 // numeric versions take one. A suffix keeps a special build out of that. Test
 // builds set RM_APP_VERSION to exercise the update itself.
 #ifndef RM_APP_VERSION
-#define RM_APP_VERSION "0.3.0-nas.1"
+#define RM_APP_VERSION "0.3.0-nas.2"
 #endif
 inline constexpr char kRenderMeshAppVersion[] = RM_APP_VERSION;
 inline constexpr int kBlenderFrameMin = 0;
@@ -576,6 +576,7 @@ struct WorkItem {
 
 struct SharedLibrary;
 struct LibraryStatus;
+struct CompanyDefaults;
 
 // True when the peer can take part in this job: it accepts project copies, or,
 // for a job of the shared NAS library, it is connected to the same library.
@@ -650,6 +651,16 @@ public:
     // Company NAS mode. ConfigureLibrary opens or creates the library in
     // `folder` and switches this computer to it; it can wait for the network.
     bool ConfigureLibrary(const fs::path& folder, std::wstring& result);
+    // The library that the file RenderMesh.company.ini names. A new computer
+    // connects to it by itself; see Impl::LibraryLoop.
+    const CompanyDefaults& Company() const;
+    // Why a new computer is not connected; empty before the first attempt.
+    std::wstring CompanyLibraryProblem() const;
+    // Opens the library, and never creates one. With `automatic`, only a
+    // computer without a storage mode changes.
+    bool ConnectCompanyLibrary(std::wstring& result, bool automatic = false);
+    // True once after a connection that nobody asked for.
+    bool TakeCompanyLibraryNews();
     bool UseLocalStorage(std::wstring& error);
     // Parent folder of new job outputs; empty restores <library>/outputs.
     bool SetDefaultOutput(const fs::path& folder, std::wstring& error);
@@ -703,6 +714,8 @@ public:
 
 private:
     struct Impl;
+    // `newComputerOnly` leaves a computer alone that has a storage mode.
+    bool SelectLibrary(const fs::path& folder, bool newComputerOnly, std::wstring& result);
     std::unique_ptr<Impl> impl_;
     ConfigStore store_;
     mutable std::mutex configMutex_;

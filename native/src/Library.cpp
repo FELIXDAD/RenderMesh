@@ -571,6 +571,59 @@ bool CheckLibraryFolder(const fs::path& folder, LibraryFolderCheck& result,
     return true;
 }
 
+// -------------------------------------------------------- company defaults
+
+CompanyDefaults ParseCompanyDefaults(std::string_view text) {
+    CompanyDefaults result;
+    const std::wstring file = std::wstring(L"公司配置文件 ") + kCompanyFileName;
+    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+    if (!text.empty() &&
+        (text.find('\0') != std::string_view::npos ||
+         !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(),
+                              static_cast<int>(text.size()), nullptr, 0))) {
+        result.error = file + L" 不是 UTF-8 编码，请用记事本另存为 UTF-8";
+        return result;
+    }
+    auto trim = [](std::string_view value) {
+        const size_t first = value.find_first_not_of(" \t\r");
+        if (first == std::string_view::npos) return std::string_view{};
+        return value.substr(first, value.find_last_not_of(" \t\r") - first + 1);
+    };
+    while (!text.empty()) {
+        const size_t end = text.find('\n');
+        const std::string_view line = trim(text.substr(0, end));
+        text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
+        const size_t equals = line.find('=');
+        if (line.empty() || line.front() == '#' || line.front() == ';' ||
+            line.front() == '[' || equals == std::string_view::npos ||
+            trim(line.substr(0, equals)) != "shared_library")
+            continue;
+        std::string_view value = trim(line.substr(equals + 1));
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+            value = value.substr(1, value.size() - 2);
+        result.library =
+            fs::path(Utf8ToWide(std::string(value))).make_preferred().lexically_normal();
+    }
+    if (result.library.empty()) {
+        result.error = file + L" 里没有写 shared_library = 共享库的路径";
+    } else if (!result.library.is_absolute()) {
+        result.error = file + L" 里的共享库路径不完整：" + result.library.wstring();
+        result.library.clear();
+    }
+    return result;
+}
+
+CompanyDefaults ReadCompanyDefaults() {
+    const fs::path path = ExecutableDirectory() / kCompanyFileName;
+    std::string text;
+    DWORD code = ERROR_SUCCESS;
+    if (ReadSmallFile(path, text, code)) return ParseCompanyDefaults(text);
+    if (IsMissing(code)) return {};
+    CompanyDefaults result;
+    result.error = L"无法读取公司配置文件 " + path.wstring() + L"：" + LastErrorMessage(code);
+    return result;
+}
+
 // ---------------------------------------------------------------- manifest
 
 bool FileStamp::Matches(const FileStamp& other) const {
