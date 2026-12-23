@@ -40,7 +40,7 @@ struct ComputersPage: View {
             TableColumn("电脑") { computer in
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
-                        Image(systemName: computer.isMac ? "apple.logo" : "pc")
+                        Image(systemName: computer.isMac ? "desktopcomputer" : "pc")
                             .foregroundStyle(.secondary)
                             .help(computer.isMac ? "macOS" : "Windows")
                         Text(computer.name).lineLimit(1)
@@ -75,7 +75,12 @@ struct ComputersPage: View {
             .width(min: 120, ideal: 170)
         }
         .overlay(alignment: .bottom) {
-            if model.computers.count == 1 { NoPeersHint().padding(20) }
+            if model.computers.count == 1 {
+                NoPeersHint()
+                    .padding(16)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(20)
+            }
         }
     }
 

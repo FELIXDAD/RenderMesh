@@ -74,7 +74,7 @@ struct ConfigureJobSheet: View {
                 }
                 ForEach(job.transfers) { transfer in
                     HStack {
-                        Image(systemName: transfer.isMac ? "apple.logo" : "pc").foregroundStyle(.secondary)
+                        Image(systemName: transfer.isMac ? "desktopcomputer" : "pc").foregroundStyle(.secondary)
                         Text(transfer.name)
                         Spacer()
                         if transfer.progress >= 0 {
@@ -174,7 +174,7 @@ struct HostsSheet: View {
                                              set: { set(host, $0) }))
                         .labelsHidden()
                         .disabled(!host.selectable && !host.participating)
-                    Image(systemName: host.isMac ? "apple.logo" : "pc").foregroundStyle(.secondary)
+                    Image(systemName: host.isMac ? "desktopcomputer" : "pc").foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(host.name)
                         Text(host.detail.isEmpty ? host.hardware : host.detail)
