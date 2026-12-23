@@ -10,11 +10,14 @@ TARGET ?= arm64-apple-macos14.0
 variant := $(CONFIG)$(if $(filter 1,$(DEV)),-dev)$(if $(filter 1,$(CORE)),-core)
 out := build/mac/$(variant)
 sdk := $(shell xcrun --sdk macosx --show-sdk-path)
+# The SwiftUI macros of the macOS 27 SDK need Xcode. The Command Line Tools also
+# contain a macOS 26 SDK, which has the same views without macros.
+swiftsdk ?= $(or $(if $(findstring /CommandLineTools,$(sdk)),$(lastword $(sort $(wildcard $(dir $(sdk))MacOSX26*.sdk)))),$(sdk))
 
 # WinMain, PlatformWindows and BlenderInstaller are the Windows counterparts of
 # the files in mac/.
 shared := $(filter-out src/WinMain.cpp src/PlatformWindows.cpp src/BlenderInstaller.cpp,$(wildcard src/*.cpp))
-native := $(if $(filter 1,$(CORE)),mac/Main.mm mac/PlatformMac.mm mac/SelfTest.mm,$(wildcard mac/*.mm))
+native := $(if $(filter 1,$(CORE)),mac/Main.mm mac/PlatformMac.mm mac/SelfTest.mm mac/BlenderInstallerMac.mm,$(wildcard mac/*.mm))
 swift := $(if $(filter 1,$(CORE)),,$(wildcard mac/app/*.swift))
 
 objects := $(shared:%.cpp=$(out)/%.o) $(native:%.mm=$(out)/%.o)
@@ -60,7 +63,7 @@ objects += $(out)/app.o
 $(out)/app.o: $(swift) mac/Bridge.h mac/Makefile
 	@mkdir -p $(@D)
 	@echo "  mac/app/*.swift"
-	@swiftc -target $(TARGET) -sdk $(sdk) -swift-version 5 $(swiftflags) -parse-as-library \
+	@swiftc -target $(TARGET) -sdk $(swiftsdk) -swift-version 5 $(swiftflags) -parse-as-library \
 	    -module-name RenderMeshApp -import-objc-header mac/Bridge.h \
 	    -whole-module-optimization -emit-object -o $@ $(swift)
 link += -L$(sdk)/usr/lib/swift -Wl,-rpath,/usr/lib/swift

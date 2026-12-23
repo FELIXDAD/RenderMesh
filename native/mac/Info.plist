@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.felixdad.rendermesh</string>
+	<key>CFBundleName</key>
+	<string>RenderMesh</string>
+	<key>CFBundleDisplayName</key>
+	<string>RenderMesh</string>
+	<key>CFBundleExecutable</key>
+	<string>RenderMesh</string>
+	<key>CFBundleIconFile</key>
+	<string>RenderMesh</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>zh_CN</string>
+	</array>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.graphics-design</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright 2026 RenderMesh contributors. Apache License 2.0.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>RenderMesh 通过本地网络发现其他电脑，并传输工程和渲染结果。</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>用于读取你添加的 Blender 工程和素材，并保存渲染结果。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>用于读取你添加的 Blender 工程和素材，并保存渲染结果。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>用于读取你添加的 Blender 工程和素材，并保存渲染结果。</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>用于读取外接磁盘上的 Blender 工程和素材，并保存渲染结果。</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>用于读取网络磁盘上的 Blender 工程和素材，并保存渲染结果。</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Blender 工程</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>None</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>blend</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

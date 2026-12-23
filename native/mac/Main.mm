@@ -72,6 +72,9 @@ bool ParseOptions(const std::vector<std::string>& arguments, std::string& error)
             continue;
         }
         if (argument == "--no-dialog") continue;
+        if (argument == "--test-install-blender" && index + 3 < arguments.size())
+            std::exit(RunInstallerTest(arguments[index + 1], arguments[index + 2],
+                                       arguments[index + 3]));
         if (argument == "--test-orphan" && index + 1 < arguments.size())
             std::exit(RunOrphanTestProcess(arguments[index + 1]));
 #endif
@@ -90,6 +93,7 @@ bool ParseOptions(const std::vector<std::string>& arguments, std::string& error)
         else if (argument == "--state-report") gOptions.stateReport = value;
 #ifdef RM_DEV_TOOLS
         else if (argument == "--report") gOptions.report = value;
+        else if (argument == "--open-view") gOptions.openView = value;
 #endif
         else {
             error = "Unknown option: " + argument;

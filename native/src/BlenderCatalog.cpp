@@ -139,11 +139,13 @@ bool ReadBlenderCatalog(
     entries.clear();
     std::string rootHtml;
     if (!download(L"https://mirror.blender.org/release/", rootHtml, error)) return false;
-    std::set<std::string> ltsBranches;
+    // blender.org can refuse automated requests, so the released LTS branches
+    // are also listed here. The label is information only.
+    std::set<std::string> ltsBranches = {"4.2", "4.5", "5.2"};
     std::string ltsHtml;
     std::wstring ltsError;
     if (download(L"https://www.blender.org/download/lts/", ltsHtml, ltsError))
-        ltsBranches = ParseLtsBranches(ltsHtml);
+        ltsBranches.merge(ParseLtsBranches(ltsHtml));
     else
         LogWarning("Blender LTS labels could not be refreshed: " + WideToUtf8(ltsError));
     for (const std::string& branch : ParseBranches(rootHtml)) {

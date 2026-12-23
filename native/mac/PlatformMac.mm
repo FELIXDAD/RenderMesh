@@ -628,8 +628,10 @@ ProcessResult RunProcess(
 
 double IdleSeconds() {
 #ifdef RM_DEV_TOOLS
-    // Farm tests must not depend on whether somebody uses this Mac.
-    if (const char* fixed = getenv("RENDERMESH_TEST_IDLE_SECONDS")) return std::atof(fixed);
+    // Farm tests must not depend on whether somebody uses this Mac. The value
+    // is a number of seconds, or a file that contains it and may change.
+    if (const char* fixed = getenv("RENDERMESH_TEST_IDLE_SECONDS"))
+        return std::atof(*fixed == '/' ? ReadFileText(fixed).c_str() : fixed);
 #endif
     double idle = -1;
     if (io_registry_entry_t entry = IOServiceGetMatchingService(
@@ -660,6 +662,14 @@ HardwareInfo QueryHardwareInfo() {
     if (sysctlbyname("machdep.cpu.brand_string", brand, &size, nullptr, 0) == 0)
         result.cpuModel = brand;
     if (result.cpuModel.empty()) result.cpuModel = "Unknown CPU";
+#ifdef RM_DEV_TOOLS
+    // Lets one Mac show how mixed systems look in the interface.
+    if (const char* model = getenv("RENDERMESH_TEST_CPU")) {
+        result.cpuModel = model;
+        result.gpuModels = {"NVIDIA GeForce RTX 4090"};
+        return result;
+    }
+#endif
     // The model name is display text on every node. The suffix lets users of
     // Windows nodes see which computers run macOS without a protocol change.
     result.cpuModel += kMacHardwareSuffix;

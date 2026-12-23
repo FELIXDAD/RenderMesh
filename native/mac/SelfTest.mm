@@ -4,6 +4,8 @@
 
 #include "SelfTest.hpp"
 
+#include "BlenderInstallerMac.hpp"
+
 #include "../src/Render.hpp"
 
 #include <signal.h>
@@ -176,6 +178,33 @@ const char* TestSystem() {
 }
 
 }  // namespace
+
+int RunInstallerTest(const std::string& version, const fs::path& cache,
+                     const fs::path& applications) {
+    std::atomic<bool> cancel = false;
+    std::wstring error;
+    std::vector<BlenderCatalogEntry> releases;
+    if (!FetchMacBlenderCatalog(releases, cancel, error)) {
+        std::printf("%s\n", WideToUtf8(error).c_str());
+        return 1;
+    }
+    for (const auto& release : releases) {
+        std::printf("%s%s\n", release.version.c_str(), release.lts ? " LTS" : "");
+        if (release.version != version) continue;
+        int lastPercent = -1;
+        const fs::path executable = InstallMacBlender(
+            release, cache, applications, cancel,
+            [&](double fraction, const std::wstring& detail) {
+                const int percent = static_cast<int>(fraction * 100);
+                if (percent / 5 == lastPercent / 5 && percent != 100) return;
+                lastPercent = percent;
+                std::printf("%d%% %s\n", percent, WideToUtf8(detail).c_str());
+            }, error);
+        std::printf("%s\n", executable.empty() ? WideToUtf8(error).c_str() : executable.c_str());
+        return executable.empty() ? 1 : 0;
+    }
+    return 0;
+}
 
 int RunOrphanTestProcess(const fs::path& root) {
     RunProcess("/bin/sh", {L"-c", L"echo $$ > orphan.pid; exec sleep 60"}, root / "orphan.log");

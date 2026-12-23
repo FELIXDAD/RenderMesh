@@ -8,6 +8,7 @@ Creates:
                        backslashes in relative paths, and a texture whose file
                        name is stored decomposed (as some macOS programs do)
   mac/shot.blend       Eevee project with an ordinary relative output folder
+  slow/shot.blend      Cycles GPU project with frames of a few seconds
 """
 import math
 import os
@@ -118,4 +119,13 @@ save(os.path.join(folder, 'shot.blend'))
 scene, material = build_scene('BLENDER_EEVEE', 4)
 scene.render.filepath = '//render/frame_'
 save(os.path.join(root, 'mac', 'shot.blend'))
+
+# 3. Longer frames for tests that interrupt a computer.
+scene, material = build_scene('CYCLES', 8)
+scene.cycles.device = 'GPU'
+scene.cycles.samples = 1024
+scene.cycles.use_adaptive_sampling = False
+scene.render.resolution_x = scene.render.resolution_y = 320
+scene.render.filepath = '//render/frame_'
+save(os.path.join(root, 'slow', 'shot.blend'))
 print('FIXTURES_OK')

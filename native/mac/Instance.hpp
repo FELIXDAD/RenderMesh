@@ -28,6 +28,8 @@ struct LaunchOptions {
     fs::path report;
     fs::path stateReport;
     std::string matchId;
+    // Development builds: sheet or window to open for interface checks.
+    std::string openView;
 };
 
 // Options of this process, for the desktop application.
