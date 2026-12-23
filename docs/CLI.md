@@ -1,8 +1,10 @@
 # 命令行指南
 
-适用于 RenderMesh 0.3.0-nas.1。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。程序内的帮助（`help`）使用简化技术英语，内容与本手册一致。
+适用于 RenderMesh 0.3.0-nas.1。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
 
-本手册的每段 PowerShell 示例都由 `native/test-cli-manual.py` 按顺序实际执行过。把示例里的路径、匹配 ID 和电脑名称换成自己的即可照抄。
+这份手册已经编进程序，不用联网：`RenderMesh.exe -help` 显示全文，`RenderMesh.exe submit -help` 只看一个命令。
+
+示例可以直接照抄，把路径、匹配 ID 和电脑名称换成自己的。
 
 - [启动方式](#启动方式)
 - [流程一：无界面电脑首次配置](#流程一无界面电脑首次配置)
@@ -19,9 +21,9 @@
 
 ```powershell
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
-.\RenderMesh.exe help | Out-Host
-.\RenderMesh.exe help submit | Out-Host
-.\RenderMesh.exe version --json | Out-Host
+.\RenderMesh.exe -help | Out-Host
+.\RenderMesh.exe submit -help | Out-Host
+.\RenderMesh.exe version | Out-Host
 ```
 
 EXE 使用 Windows GUI 子系统。PowerShell 命令后要接 `| Out-Host`、`| ConvertFrom-Json`，或把结果赋给变量，PowerShell 才会等它结束。在 cmd.exe 中使用 `start /wait RenderMesh.exe <command>`。
@@ -147,6 +149,24 @@ $failed | Format-Table frame, node, error -Wrap | Out-Host
 ## 命令参考
 
 方括号里的是可选项，`|` 表示二选一。
+
+### help、version：手册和版本
+
+```text
+-help [<command>]
+<command> -help
+help [<command>]
+version
+```
+
+`-help` 显示这份手册的全文，写上命令名就只显示那一节。`--help`、`-h`、`/help` 和 `/?` 作用相同。全文较长，可以接 `| more` 翻页，或用 `> cli.txt` 存成文件。`help` 显示简短的英文命令列表，`help <command>` 显示一个命令的英文说明。
+
+```powershell
+.\RenderMesh.exe help | Out-Host
+.\RenderMesh.exe help submit | Out-Host
+.\RenderMesh.exe retry -help | Out-Host
+.\RenderMesh.exe version --json | Out-Host
+```
 
 ### inspect：检查工程
 
@@ -445,6 +465,7 @@ update install
 
 | 命令 | 主要字段 |
 | --- | --- |
+| `-help`、`help` | `help`：文字内容 |
 | `version` | `version` |
 | `inspect` | `pass`、`frame_start`、`frame_end`、`frame_step`、`render_engine`、`version`（Blender 版本）、`missing`、`unpacked`、`warnings`、`can_ignore_asset_warnings`、`summary` |
 | `submit` | `job`、`report`（同 `inspect`） |

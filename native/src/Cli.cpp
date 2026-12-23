@@ -11,6 +11,7 @@
 
 #include "Http.hpp"
 #include "Library.hpp"
+#include "Manual.hpp"
 #include "Render.hpp"
 
 namespace rm {
@@ -34,6 +35,30 @@ public:
     }
     void Out(std::string_view text) { Write(out_, text); }
     void Err(std::string_view text) { Write(err_ ? err_ : out_, text); }
+    // The manual is Chinese. PowerShell decodes a pipe with the code page of
+    // its console, so convert the text to it; without a console use UTF-8.
+    void Manual(const std::string& text) {
+        DWORD mode = 0;
+        if (!out_ || GetConsoleMode(out_, &mode)) {
+            size_t start = 0;  // one write per line; long writes can fail
+            while (start < text.size()) {
+                const size_t end = std::min(text.find('\n', start), text.size() - 1) + 1;
+                Write(out_, std::string_view(text).substr(start, end - start));
+                start = end;
+            }
+            return;
+        }
+        if (!attached_) attached_ = AttachConsole(ATTACH_PARENT_PROCESS) != FALSE;
+        const UINT page = GetConsoleOutputCP();
+        if (page == 0 || page == CP_UTF8) return Write(out_, text);
+        const std::wstring wide = Utf8ToWide(text);
+        const int size = WideCharToMultiByte(page, 0, wide.data(), static_cast<int>(wide.size()),
+                                             nullptr, 0, nullptr, nullptr);
+        std::string encoded(static_cast<size_t>(std::max(0, size)), '\0');
+        WideCharToMultiByte(page, 0, wide.data(), static_cast<int>(wide.size()),
+                            encoded.data(), size, nullptr, nullptr);
+        Write(out_, encoded);
+    }
 
 private:
     HANDLE Resolve(DWORD which) {
@@ -78,6 +103,13 @@ USAGE
       Start the desktop application.
   RenderMesh.exe <command> [arguments] [options]
       Do one operation, write the result, and stop.
+
+THE COMPLETE MANUAL (Chinese)
+  RenderMesh.exe -help
+      Show all commands, options, default values, examples, JSON fields and
+      common errors.
+  RenderMesh.exe <command> -help
+      Show the manual of one command, for example "RenderMesh.exe submit -help".
 
 COMMANDS
   help [<command>]    Show this help, or the help for one command.
@@ -384,7 +416,9 @@ Arguments Parse(int count, LPWSTR* values) {
     arguments.command = WideToUtf8(values[1]);
     for (int index = 2; index < count; ++index) {
         const std::string text = WideToUtf8(values[index]);
-        if (kFlagOptions.contains(text)) {
+        if (IsHelpOption(values[index])) {
+            arguments.flags.insert("-help");
+        } else if (kFlagOptions.contains(text)) {
             arguments.flags.insert(text);
         } else if (kValueOptions.contains(text)) {
             if (index + 1 >= count) {
@@ -1220,12 +1254,16 @@ int StorageMove(const Arguments& arguments, Reporter& reporter, LocalNode& node,
 
 }  // namespace
 
+bool IsHelpOption(const std::wstring& argument) {
+    return argument == L"-help" || argument == L"--help" || argument == L"-h" ||
+        argument == L"/help" || argument == L"/?";
+}
+
 bool IsCommandLineCommand(const std::wstring& argument) {
     // Every first argument that is not an option of the desktop application
     // is a command; unknown commands fail with exit code 2 instead of
     // silently opening a window.
-    return argument == L"--help" || argument == L"-h" || argument == L"/?" ||
-        argument == L"--version" || (!argument.empty() && argument[0] != L'-' &&
+    return IsHelpOption(argument) || argument == L"--version" || (!argument.empty() && argument[0] != L'-' &&
                                      argument != L"serve");
 }
 
@@ -1233,10 +1271,23 @@ int RunCommandLine(int count, LPWSTR* values) {
     Output output;
     Arguments arguments = Parse(count, values);
     Reporter reporter(output, arguments.json);
+    const std::string& command = arguments.command;
+    const bool wholeManual = IsHelpOption(values[1]);
+    if (wholeManual || arguments.flags.contains("-help")) {
+        // "-help submit" and "submit -help" are the same.
+        const std::string topic = !wholeManual ? command
+            : arguments.positional.empty() ? std::string{}
+                                           : WideToUtf8(arguments.positional.front());
+        const std::string text = ManualText(topic);
+        if (text.empty())
+            return reporter.Failure(kExitUsage, "There is no command \"" + topic + "\".");
+        if (arguments.json) return reporter.Success({{"help", text}}, text);
+        output.Manual(text);
+        return kExitOk;
+    }
     if (!arguments.error.empty())
         return reporter.Failure(kExitUsage, WideToUtf8(arguments.error));
-    const std::string& command = arguments.command;
-    if (command == "help" || command == "--help" || command == "-h" || command == "/?") {
+    if (command == "help") {
         if (!arguments.positional.empty()) {
             const std::string topic = WideToUtf8(arguments.positional.front());
             for (const auto& entry : kCommandHelp)

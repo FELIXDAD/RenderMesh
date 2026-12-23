@@ -61,7 +61,7 @@ $job = (.\RenderMesh.exe submit "D:\Projects\shot.blend" --name shot010 --wait -
 .\RenderMesh.exe output $job | Out-Host
 ```
 
-[命令行指南](docs/CLI.md)有每个命令的说明，以及无界面电脑配置、NAS 模式、批量提交和排查失败帧的完整流程。
+完整手册已编进程序：`.\RenderMesh.exe -help | Out-Host`。[命令行指南](docs/CLI.md)是同一份内容，有每个命令的说明，以及无界面电脑配置、NAS 模式、批量提交和排查失败帧的完整流程。
 
 ## 数据和网络
 

@@ -72,7 +72,7 @@ config.json 含凭证，不要公开上传。
 
 7. 命令行（PowerShell）
 ----------------------
-.\RenderMesh.exe help | Out-Host
+.\RenderMesh.exe -help | Out-Host      （完整手册）
 .\RenderMesh.exe status --json | Out-Host
 .\RenderMesh.exe inspect "D:\Projects\shot.blend" --json | Out-Host
 .\RenderMesh.exe submit "D:\Projects\shot.blend" --wait --json | Out-Host

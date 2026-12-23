@@ -11204,7 +11204,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     InitCommonControlsEx(&controls);
     int argumentCount = 0;
     LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &argumentCount);
-    if (argumentCount >= 2 && IsCommandLineCommand(arguments[1])) {
+    bool helpRequested = false;
+    for (int i = 1; i < argumentCount; ++i)
+        helpRequested = helpRequested || IsHelpOption(arguments[i]);
+    if (argumentCount >= 2 && (helpRequested || IsCommandLineCommand(arguments[1]))) {
         const int exitCode = RunCommandLine(argumentCount, arguments);
         LocalFree(arguments);
         OleUninitialize();

@@ -104,6 +104,42 @@ def compare_with_help(exe, manual):
         check(option in known, f'help has {option}')
 
 
+def check_embedded_manual(exe, manual, environment):
+    def show(*arguments):
+        result = subprocess.run([exe, *arguments, '--json'], env=environment, capture_output=True)
+        check(result.returncode == 0, 'manual: ' + ' '.join(arguments), result.stdout)
+        return json.loads(result.stdout.decode('utf-8'))['help']
+
+    whole = show('-help')
+    for option in ('--help', '-h', '/?', '/help'):
+        check(show(option) == whole, f'{option} shows the whole manual')
+    marks = re.findall(r'^#+ (.+)$', manual, re.MULTILINE)
+    check(all(mark.replace('`', '') in whole for mark in marks),
+          f'the program contains all {len(marks)} chapters of docs/CLI.md')
+    lines = [line for _, _, code in blocks(manual) for line in code.splitlines() if line.strip()]
+    check(all(line in whole for line in lines), f'and all {len(lines)} lines of the examples')
+    check('<!--' not in whole and '](' not in whole and '**' not in whole, 'without markup')
+    text = json.loads(subprocess.run([exe, 'help', '--json'], capture_output=True).stdout)['help']
+    for command in re.findall(r'^  ([a-z]+)(?: [\[<].*?)?  +[A-Z]', text, re.MULTILINE):
+        section = show(command, '-help')
+        check(len(section) < len(whole) / 4 and command in section.splitlines()[0],
+              f'"{command} -help" shows only its section', section[:300])
+    unknown = subprocess.run([exe, 'nonsense', '-help', '--json'], capture_output=True)
+    check(unknown.returncode == 2, 'an unknown command has exit code 2')
+    # A console with the Chinese code page must get readable text from a pipe.
+    shell = shutil.which('pwsh') or shutil.which('powershell')
+    for page in (936, 65001):
+        script = (f'chcp {page} | Out-Null; '
+                  f'[Console]::OutputEncoding = [Text.Encoding]::GetEncoding({page}); '
+                  f'$text = & "{exe}" -help | Out-String; '
+                  'if ($text.Contains([string][char]0x547D + [char]0x4EE4 + [char]0x884C)) '
+                  '{ exit 0 } else { exit 9 }')
+        result = subprocess.run([shell, '-NoProfile', '-Command', script], capture_output=True,
+                                creationflags=subprocess.CREATE_NEW_CONSOLE)
+        check(result.returncode == 0, f'the manual is readable in PowerShell with code page {page}',
+              result.stdout[-500:] + result.stderr[-500:])
+
+
 def main():
     older, newer, blender, nas_root, local_root = (os.path.abspath(v) for v in sys.argv[1:6])
     name = f'manual-{time.strftime("%H%M%S")}-{random.randrange(1000):03d}'
@@ -128,6 +164,7 @@ def main():
     with open(MANUAL, encoding='utf-8') as handle:
         manual = handle.read()
     compare_with_help(exe, manual)
+    check_embedded_manual(exe, manual, os.environ)
 
     ports, discovery = [free_port(), free_port()], random.randrange(40000, 49000)
     data = [os.path.join(local, 'data1'), os.path.join(local, 'data2')]

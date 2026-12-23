@@ -2,6 +2,7 @@
 
 1 RT_MANIFEST "app.manifest"
 101 ICON "assets\\RenderMesh.ico"
+201 RCDATA "../docs/CLI.md"
 
 1 VERSIONINFO
  FILEVERSION 0,3,0,1

@@ -86,7 +86,7 @@ python .\native\test-nas-library.py .\native\build\Release\RenderMesh.exe "C:\Pr
 
 最后一个参数为 `main`、`changed`（素材被修改）或 `outage`（NAS 断开），三项可以同时运行。`native/test-nas-windows.ps1` 一次运行全部检查。
 
-`native/test-cli-manual.py` 按顺序执行 [CLI 指南](CLI.md) 里的每段示例，并核对手册与 `help` 是否一致。它需要两个数字版本号的构建来真正安装一次局域网更新，用 `native/build-mac.sh --test-version 0.3.901 --output-dir native/build/test-901` 生成。修改命令行时要同时更新手册和 `Cli.cpp` 的帮助文本。
+`native/test-cli-manual.py` 按顺序执行 [CLI 指南](CLI.md) 里的每段示例，并核对手册与 `help` 是否一致。它需要两个数字版本号的构建来真正安装一次局域网更新，用 `native/build-mac.sh --test-version 0.3.901 --output-dir native/build/test-901` 生成。`docs/CLI.md` 作为资源编进 EXE，`-help` 直接显示它，所以改手册后要重新编译。修改命令行时要同时更新手册和 `Cli.cpp` 的帮助文本。
 
 ### 在 macOS 上编译
 
@@ -134,6 +134,7 @@ ZIP 包含 `RenderMesh.exe`、中文快速指南、项目许可证和第三方�
 | `native/src/BlenderAdapter.cpp` | Blender 检查、打包、渲染和预览 |
 | `native/src/BlenderInstaller.*` | 官方 Blender 版本查询和 MSI 下载 |
 | `native/src/Cli.*` | 用户命令行和本机控制请求 |
+| `native/src/Manual.*` | `-help`：显示编进程序的命令行手册 |
 | `native/src/UiModel.*` | 界面状态投影 |
 | `native/src/WinMain.cpp` | 原生窗口、交互、托盘和程序入口 |
 | `native/src/LegacyJobs.cpp` | 读取历史任务记录 |
