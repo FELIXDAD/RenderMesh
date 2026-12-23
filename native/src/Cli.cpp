@@ -217,7 +217,8 @@ const CommandHelp kCommandHelp[] = {
   Show or change the computers that render a job.
   Without options, the output gives each computer, its state and the cause when
   it cannot render the job.
-  A list contains computer names or node IDs with commas between them.
+  A list contains computer names or node IDs with commas between them. In
+  PowerShell, put a list with commas in quotes.
   --add <list>        Let these computers render the job.
   --remove <list>     Do not give new frames to these computers.
   --retry <list>      Examine or copy the project again after a failure.
@@ -311,7 +312,8 @@ RenderMesh.exe contributions clear <package-id>|all [--json]
   --package <n>            Send n frames to a computer in one package.
                            Use a value from 1 to 20. The default is 5.
   --test-frames <list>     Render these frames first, for example "1,50,100"
-                           or "1-3". The default is the first frame.
+                           or "1-3". The default is the first frame. In
+                           PowerShell, put a list with commas in quotes.
   --output <folder>        NAS mode only. Write the images below this folder.
                            RenderMesh makes a folder for the job in it.
   --wait                   Wait until the test frames are complete. The exit
@@ -1038,7 +1040,8 @@ std::string SettingsText(const json& settings) {
             ? std::string("not found") : settings.value("blender_path", "")) + "\n" +
         "Auto-start:   " + onOff("auto_start") +
             (settings.value("silent_auto_start", false) ? ", silent" : "") + "\n" +
-        "Storage:      " + settings.value("storage_mode", "") + ", " +
+        "Storage:      " + (settings.value("storage_mode", "") == "nas"
+            ? "NAS library; logs and control files in " : "local, ") +
             settings.value("project_storage", "") + "\n" +
         "Ports:        TCP " + std::to_string(settings.value("http_port", 0)) + ", UDP " +
             std::to_string(settings.value("discovery_port", 0)) + "\n";

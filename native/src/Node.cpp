@@ -2155,6 +2155,15 @@ struct NodeApp::Impl {
         return status;
     }
 
+    // Waits until the first answer after a start or a change of the library, so
+    // that a script can continue at once. Never call it on the UI thread.
+    void AwaitLibrary() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (CurrentLibraryStatus().health == LibraryHealth::Checking &&
+               !stopRequested.load() && std::chrono::steady_clock::now() < deadline)
+            Sleep(50);
+    }
+
     void WakeLibrary(bool forget) {
         {
             std::scoped_lock lock(libraryMutex);
@@ -3781,6 +3790,7 @@ struct NodeApp::Impl {
             if (!localControl(request, response)) return;
             LibraryPreparation preparation;
             std::wstring error;
+            AwaitLibrary();
             if (!owner->BeginLibraryPreparation(preparation, error))
                 return failure(response, error);
             reply(response, {{"ok", true}, {"job_id", preparation.jobId},
@@ -3873,6 +3883,7 @@ struct NodeApp::Impl {
             const std::string id = body.value("id", "");
             const auto job = owner->FindJob(id);
             if (!job) return failure(response, L"未找到任务", 404);
+            if (job->Library()) AwaitLibrary();
             std::wstring error;
             bool ok = false;
             if (action == "test") {
@@ -8265,6 +8276,7 @@ bool NodeApp::ConfigureLibrary(const fs::path& folder, std::wstring& result) {
     if (!UpdateConfig(std::move(config), result)) return false;
     LogInfo("NAS library selected; path=" + WideToUtf8(library.root.wstring()) +
             "; id=" + library.id);
+    if (Running()) impl_->AwaitLibrary();
     result = L"已使用公司 NAS 模式，共享库：" + library.root.wstring();
     return true;
 }

@@ -243,8 +243,9 @@ function Invoke-RenderMesh {
             commands = [json.loads(line) for line in handle]
         failed = [row for row in commands if row['exit']]
         check(not failed, f'{len(commands)} commands had exit code 0', failed)
-        check(output.count('246810') == 1, 'the matching ID is only in the output of '
-              '--show-matching-id', output.count('246810'))
+        # The manual itself, shown by the first example, contains the sample ID.
+        shown = output.count('246810') - manual.count('246810')
+        check(shown == 1, 'the matching ID is only in the output of --show-matching-id', shown)
 
         def run(*arguments, expect):
             value = subprocess.run([exe, *arguments, '--json'], env=environment, capture_output=True)

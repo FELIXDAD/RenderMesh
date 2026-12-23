@@ -87,7 +87,7 @@ $jobId = $submitted.job.id
 渲染测试帧。`--output` 指定这个任务的成片放在哪里，程序会在里面新建一个任务文件夹；不写就用默认位置：
 
 ```powershell
-.\RenderMesh.exe test $jobId --frames 1-12 --package 4 --test-frames 1,12 --output "\\nas\media\Renders" --wait | Out-Host
+.\RenderMesh.exe test $jobId --frames 1-12 --package 4 --test-frames "1,12" --output "\\nas\media\Renders" --wait | Out-Host
 .\RenderMesh.exe output $jobId | Out-Host
 ```
 
@@ -208,7 +208,7 @@ $second = (.\RenderMesh.exe submit "D:\Projects\shot.blend" --name shot020 --wai
 workers <job-id> [--add <list>] [--remove <list>] [--retry <list>]
 ```
 
-不带选项时列出每台电脑、状态，以及不能参与的原因。列表用逗号分隔，可以写电脑名称或节点 ID；名称重复时要写节点 ID。已完成的任务不能修改。
+不带选项时列出每台电脑、状态，以及不能参与的原因。列表用逗号分隔，可以写电脑名称或节点 ID，在 PowerShell 里要加引号，例如 `"RENDER-02,RENDER-03"`；名称重复时要写节点 ID。已完成的任务不能修改。
 
 | 参数 | 含义 |
 | --- | --- |
@@ -249,7 +249,7 @@ test <job-id> [--frames <first>-<last>] [--step <n>] [--package <n>]
 | `--frames <first>-<last>` | 帧范围，不能超出工程的范围 | 工程的帧范围 |
 | `--step <n>` | 每隔几帧渲染一帧 | 工程的步长 |
 | `--package <n>` | 一次派给一台电脑的帧数，1–20。同一包只打开一次工程，数值大一些可以减少从 NAS 读取的次数 | 5 |
-| `--test-frames <list>` | 先渲染的帧，例如 `1,50,100` 或 `1-3` | 第一帧 |
+| `--test-frames <list>` | 先渲染的帧，例如 `"1,50,100"` 或 `1-3`。在 PowerShell 里，带逗号的列表要加引号 | 第一帧 |
 | `--output <folder>` | 仅 NAS 模式。成片放在这个文件夹里新建的任务文件夹中 | `storage` 里的默认输出位置 |
 | `--wait` | 等测试帧渲染完。有测试帧失败时退出码为 1 | 立即返回 |
 | `--timeout <seconds>` | 最多等多久。超时后任务继续 | 不限时间 |
@@ -529,6 +529,7 @@ NAS 断开时任务保持原来的状态，帧停在 `pending`，恢复后自动
 | --- | --- |
 | 退出码 3 | 先打开桌面程序或运行 `serve`；确认 `--data-dir` 和 `--port` 与节点一致 |
 | 没有任何输出，命令立即返回 | 在 PowerShell 命令后加 `\| Out-Host` |
+| 提示命令需要一个参数，但参数看起来没写错 | 带逗号的列表没有加引号，PowerShell 把它拆成了几个参数。写成 `--test-frames "1,50,100"` |
 | 中文显示为乱码 | 先执行 `[Console]::OutputEncoding = [Text.UTF8Encoding]::new()` |
 | `工程尚未在所有参与电脑上传完成` | 用 `wait` 等到 `ready`；某台电脑一直失败时用 `workers --remove` 移出 |
 | `只有测试完成的任务才能开始全速渲染` | 先执行 `test --wait` |
