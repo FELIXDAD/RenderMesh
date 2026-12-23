@@ -4,7 +4,8 @@ Usage: python take-manual-screenshots.py <RenderMesh-dev.exe> <blender.exe> <nas
                                          <local folder> <screenshot folder> [--automation]
 
 --automation presses the buttons with BM_CLICK, as accessibility tools do. Without
-it, the script sends the messages of a mouse click.
+it, the script sends the messages of a mouse click. --company takes only the pictures
+of new installations, which needs less than a minute.
 
 Two isolated nodes run on this computer: the desktop program RENDER-01 and a node
 without a window, RENDER-02. They use a new library below <nas folder>, new data
@@ -349,15 +350,14 @@ def answers(folder):
                           capture_output=True, timeout=30).returncode == 0
 
 
-def start(folder, *arguments, program=None):
+def start(folder, *arguments):
     environment = dict(os.environ, TEMP=temporary, TMP=temporary, RENDERMESH_TEST_IDLE='1')
-    return subprocess.Popen([program or exe, *arguments, '--data-dir', folder], env=environment,
+    return subprocess.Popen([exe, *arguments, '--data-dir', folder], env=environment,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def desktop(folder, *arguments, program=None):
-    return start(folder, '--no-update-check', '--no-autostart-registration', *arguments,
-                 program=program)
+def desktop(folder, *arguments):
+    return start(folder, '--no-update-check', '--no-autostart-registration', *arguments)
 
 
 def job_named(folder, name):
@@ -514,18 +514,32 @@ def new_computer(name, company_library):
                        http_port=free_port(), discovery_port=random.randrange(30000, 39000),
                        blender_path=blender, theme='dark', close_behavior='exit',
                        invite_code='246810')
-    program = os.path.join(local, name, 'RenderMesh.exe')
-    shutil.copyfile(exe, program)
-    if company_library:
-        with open(os.path.join(local, name, 'RenderMesh.company.ini'), 'w',
-                  encoding='utf-8') as handle:
-            handle.write(f'shared_library = {company_library}\n')
-    process = desktop(folder, program=program)
-    running.append(process)
-    window = window_of(process, MAIN)
-    wait_for(lambda: user32.GetDlgItem(window, DIALOG), 60, 'the first message of ' + name)
+    # The program reads the file once, when it starts. No copy of the program:
+    # Windows Firewall would ask for every new place.
+    company_file = os.path.join(os.path.dirname(exe), 'RenderMesh.company.ini')
+    try:
+        if company_library:
+            with open(company_file, 'w', encoding='utf-8') as handle:
+                handle.write(f'shared_library = {company_library}\n')
+        process = desktop(folder)
+        running.append(process)
+        window = window_of(process, MAIN)
+        wait_for(lambda: user32.GetDlgItem(window, DIALOG), 60, 'the first message of ' + name)
+    finally:
+        if company_library:
+            os.remove(company_file)
     time.sleep(1.5)
     return folder, process, window
+
+
+def only_company():
+    node = configure(os.path.join(local, 'admin'), storage_mode='local', http_port=free_port(),
+                     discovery_port=random.randrange(30000, 39000), blender_path=blender)
+    running.append(start(node, 'serve'))
+    wait_for(lambda: answers(node), 40, 'the node that creates the library')
+    cli(node, 'storage', 'nas', library)
+    company()
+    log('MANUAL_SCREENSHOTS_OK')
 
 
 def company():
@@ -549,18 +563,34 @@ def company():
     shutil.copytree(library, away, ignore=shutil.ignore_patterns('jobs', 'outputs', 'preflight'))
     click(window, NAVIGATION['settings'])
     time.sleep(1.5)
-    release = bring_to_front(window)
-    try:
-        click(window, 728)
-        menu = window_of(process, '#32768', 10)
-        time.sleep(0.6)
-        save(window, 'storage-menu', overlay=menu)
-        for key in (0x28, 0x0D):  # down, enter
-            user32.PostMessageW(menu, 0x0100, key, 0)
-            time.sleep(0.3)
-    finally:
-        release()
-    wait_for(lambda: user32.GetDlgItem(window, DIALOG), 60, 'the result of the menu')
+    # Somebody who uses this computer can close the menu or point at another item.
+    for attempt in range(1, 5):
+        release = bring_to_front(window)
+        try:
+            click(window, 728)
+            menu = window_of(process, '#32768', 10)
+            time.sleep(0.6)
+            if attempt == 1:
+                save(window, 'storage-menu', overlay=menu)
+            user32.SendMessageW(menu, 0x01E5, 0, None)  # MN_SELECTITEM: the first one
+            user32.PostMessageW(menu, 0x0100, 0x0D, 0)
+            time.sleep(1)
+        finally:
+            release()
+        deadline = time.time() + 20
+        while time.time() < deadline and not user32.GetDlgItem(window, DIALOG) and \
+                not windows_of(process, '#32770') and \
+                cli(folder, 'storage')['storage_mode'] != 'nas':
+            time.sleep(0.5)
+        others = windows_of(process, '#32770')
+        if not others and cli(folder, 'storage')['storage_mode'] == 'nas':
+            break
+        log(f'attempt {attempt}: the menu item was not used; other window: {bool(others)}; '
+            f'in front: {class_name(user32.GetForegroundWindow() or 0)}')
+        for other in others:
+            user32.PostMessageW(other, WM_CLOSE, 0, 0)
+        time.sleep(1)
+    wait_for(lambda: user32.GetDlgItem(window, DIALOG), 30, 'the result of the menu')
     check_mode(folder, 'nas')
     log('the menu connected the company library')
     stop(process)
@@ -586,6 +616,9 @@ if __name__ == '__main__':
         user32.SetProcessDPIAware()
     running = []
     try:
+        if '--company' in sys.argv:
+            only_company()
+            sys.exit()
         script = os.path.join(local, 'demo.py')
         with open(script, 'w', encoding='utf-8') as handle:
             handle.write(DEMO)

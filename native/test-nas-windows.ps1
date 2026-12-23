@@ -52,13 +52,17 @@ $desktop = [ordered]@{
         '-DevExe', $dev, '-Blender', $Blender, '-NasFolder', $NasFolder, '-LocalFolder', $LocalFolder,
         '-ScreenshotFolder', (Join-Path $results 'screenshots'))))
     # BM_CLICK is how accessibility and automation tools press a button.
+    'company-ui' = @($Python, @((Join-Path $native 'take-manual-screenshots.py'), $dev, $Blender,
+        $NasFolder, $LocalFolder, (Join-Path $results 'manual'), '--company'))
     'automation-ui' = @($Python, @((Join-Path $native 'take-manual-screenshots.py'), $dev, $Blender,
         $NasFolder, $LocalFolder, (Join-Path $results 'manual'), '--automation'))
 }
 
 function Start-Check([string]$Name, $Command) {
     $arguments = $Command[1] | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }
-    $process = Start-Process -FilePath $Command[0] -ArgumentList $arguments -PassThru -NoNewWindow `
+    # A hidden console for each check. With -NoNewWindow, a caller without a
+    # console got an empty window on the desktop for every check.
+    $process = Start-Process -FilePath $Command[0] -ArgumentList $arguments -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $results "$Name.log") `
         -RedirectStandardError (Join-Path $results "$Name.err.log")
     [void]$process.Handle   # keeps the exit code readable

@@ -2,8 +2,8 @@
 
 Usage: python test-company-library.py <RenderMesh.exe> <nas folder> <local folder>
 
-Copies the program to a new folder below <local folder>, because the file
-RenderMesh.company.ini belongs next to it, and uses new folders below <nas folder>.
+Uses a copy of the program in <local folder>\\programs\\company, because the file
+RenderMesh.company.ini belongs next to it, and new folders below <nas folder>.
 Runs only nodes without a window; private ports and data folders.
 """
 import json
@@ -35,15 +35,13 @@ def free_port():
 
 
 class Computer:
-    """A data folder with a copy of the program and its own company file."""
+    """A data folder and the company file that is there when its node starts."""
 
     def __init__(self, name, company=None, mode=None):
         self.folder = os.path.join(local, name)
-        self.data, self.exe = os.path.join(self.folder, 'data'), os.path.join(self.folder, 'RenderMesh.exe')
+        self.data = os.path.join(self.folder, 'data')
         os.makedirs(self.data)
-        shutil.copyfile(source, self.exe)
-        if company is not None:
-            self.write(company)
+        self.exe, self.company = os.path.join(program, 'RenderMesh.exe'), company
         config = {'discovery_port': random.randrange(30000, 39000),
                   'storage_mode': '' if mode is None else mode}
         if mode == 'earlier release':
@@ -53,9 +51,15 @@ class Computer:
         self.process = None
         computers.append(self)
 
-    def write(self, library):
-        with open(os.path.join(self.folder, 'RenderMesh.company.ini'), 'w', encoding='utf-8') as handle:
-            handle.write(f'; written by the test\n[RenderMesh]\nshared_library = {library}\n')
+    def write_company_file(self):
+        # A node reads the file once, when it starts, so all computers can use
+        # one program. Windows Firewall asks once for each place of a program.
+        path = os.path.join(program, 'RenderMesh.company.ini')
+        if os.path.exists(path):
+            os.remove(path)
+        if self.company is not None:
+            with open(path, 'w', encoding='utf-8') as handle:
+                handle.write(f'; written by the test\n[RenderMesh]\nshared_library = {self.company}\n')
 
     def run(self, *arguments, expect=0):
         result = subprocess.run([self.exe, *arguments, '--json', '--data-dir', self.data],
@@ -75,6 +79,7 @@ class Computer:
             config['http_port'] = free_port()
             with open(path, 'w', encoding='utf-8') as handle:
                 json.dump(config, handle)
+            self.write_company_file()
             self.process = subprocess.Popen([self.exe, 'serve', '--data-dir', self.data],
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             deadline = time.time() + 15
@@ -170,7 +175,7 @@ def main():
     problem('refused', '不是 RenderMesh 共享库')
     machines['refused'].run('storage', 'local')
     machines['refused'].stop()
-    machines['refused'].write(library)
+    machines['refused'].company = library
     machines['refused'].start()
     time.sleep(8)
     check(machines['refused'].run('storage')['storage_mode'] == 'local',
@@ -182,8 +187,11 @@ if __name__ == '__main__':
     source, nas_root, local_root = (os.path.abspath(value) for value in sys.argv[1:4])
     name = 'company-' + time.strftime('%H%M%S') + f'-{random.randrange(1000):03d}'
     nas, local = os.path.join(nas_root, name), os.path.join(local_root, name)
-    os.makedirs(nas)
-    os.makedirs(local)
+    program = os.path.join(local_root, 'programs', 'company')
+    shutil.rmtree(program, ignore_errors=True)
+    for folder in (nas, local, program):
+        os.makedirs(folder)
+    shutil.copyfile(source, os.path.join(program, 'RenderMesh.exe'))
     computers = []
     try:
         main()

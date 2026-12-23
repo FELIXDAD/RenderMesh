@@ -160,7 +160,9 @@ def main():
     os.rename(os.path.join(projects, 'shot'), os.path.join(projects, 'shot010'))
     programs = []
     for number, source in enumerate((older, newer), 1):
-        folder = os.path.join(local, f'program{number}')
+        # The same place in every run: Windows Firewall asks once for each place.
+        folder = os.path.join(os.path.dirname(local), 'programs', f'cli-{number}')
+        shutil.rmtree(folder, ignore_errors=True)
         os.makedirs(folder)
         programs.append(shutil.copy(source, os.path.join(folder, 'RenderMesh.exe')))
     exe = programs[0]
