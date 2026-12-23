@@ -94,6 +94,9 @@ private:
     std::mutex connectionsMutex_;
     std::condition_variable connectionsChanged_;
     std::set<uintptr_t> connections_;
+#ifndef _WIN32
+    bool accepting_ = false;  // listen_after_bind runs
+#endif
 };
 
 enum class Error {

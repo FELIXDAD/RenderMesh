@@ -8,6 +8,6 @@ namespace rm {
 // ("status", "submit", "help", ...) instead of starting the desktop window.
 bool IsCommandLineCommand(const std::wstring& argument);
 // Runs the operation and returns the process exit code (see `help`).
-int RunCommandLine(int count, LPWSTR* values);
+int RunCommandLine(int count, wchar_t** values);
 
 }  // namespace rm

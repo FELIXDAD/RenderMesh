@@ -1,9 +1,5 @@
 #include "Core.hpp"
 
-#include <bcrypt.h>
-#include <dxgi1_2.h>
-#include <shlobj.h>
-
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -14,10 +10,12 @@
 // libc++abi's default terminate handler demangles the type of an uncaught
 // exception before printing it. A GUI process has nowhere to print it, and the
 // demangler is ~125 KB, so report "invalid name" (-2) instead of linking it.
+#ifdef _WIN32
 extern "C" char* __cxa_demangle(const char*, char*, size_t*, int* status) {
     if (status) *status = -2;
     return nullptr;
 }
+#endif
 
 namespace rm {
 
@@ -27,29 +25,22 @@ std::mutex gLogMutex;
 fs::path gLogDirectory;
 fs::path gLogPath;
 
-std::string TrimAscii(std::string value) {
-    auto whitespace = [](unsigned char ch) { return std::isspace(ch) != 0; };
-    value.erase(value.begin(), std::find_if_not(value.begin(), value.end(), whitespace));
-    value.erase(std::find_if_not(value.rbegin(), value.rend(), whitespace).base(), value.end());
-    return value;
-}
-
 std::string LogDayStamp() {
-    SYSTEMTIME time{};
-    GetLocalTime(&time);
+    const std::tm time = LocalTime(std::time(nullptr));
     char value[16]{};
-    std::snprintf(value, sizeof(value), "%04u-%02u-%02u",
-                  time.wYear, time.wMonth, time.wDay);
+    std::strftime(value, sizeof(value), "%Y-%m-%d", &time);
     return value;
 }
 
 std::string LogTimestamp() {
-    SYSTEMTIME time{};
-    GetLocalTime(&time);
+    const auto now = std::chrono::system_clock::now();
+    const std::tm time = LocalTime(std::chrono::system_clock::to_time_t(now));
+    const int milliseconds = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            now.time_since_epoch()).count() % 1000);
     char value[32]{};
-    std::snprintf(value, sizeof(value), "%04u-%02u-%02u %02u:%02u:%02u.%03u",
-                  time.wYear, time.wMonth, time.wDay,
-                  time.wHour, time.wMinute, time.wSecond, time.wMilliseconds);
+    const size_t length = std::strftime(value, sizeof(value), "%Y-%m-%d %H:%M:%S", &time);
+    std::snprintf(value + length, sizeof(value) - length, ".%03d", milliseconds);
     return value;
 }
 
@@ -62,13 +53,7 @@ void WriteLogLine(const char* level, const std::string& message) {
     std::replace(clean.begin(), clean.end(), '\r', ' ');
     std::replace(clean.begin(), clean.end(), '\n', ' ');
     const std::string line = LogTimestamp() + " [" + level + "] " + clean + "\r\n";
-    HANDLE output = CreateFileW(gLogPath.c_str(), FILE_APPEND_DATA,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (output == INVALID_HANDLE_VALUE) return;
-    DWORD written = 0;
-    WriteFile(output, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
-    CloseHandle(output);
+    AppendFileText(gLogPath, line);
 }
 
 std::string InviteCodeFromToken(const std::string& token) {
@@ -86,182 +71,6 @@ std::string InviteCodeFromToken(const std::string& token) {
 
 }  // namespace
 
-std::wstring QuoteCommandLineArgument(const std::wstring& value) {
-    // An empty argument must stay visible as "" or the arguments shift.
-    if (!value.empty() && value.find_first_of(L" \t\"") == std::wstring::npos) return value;
-    std::wstring out = L"\"";
-    size_t slashes = 0;
-    for (wchar_t ch : value) {
-        if (ch == L'\\') {
-            ++slashes;
-        } else if (ch == L'\"') {
-            out.append(slashes * 2 + 1, L'\\');
-            out.push_back(ch);
-            slashes = 0;
-        } else {
-            out.append(slashes, L'\\');
-            slashes = 0;
-            out.push_back(ch);
-        }
-    }
-    out.append(slashes * 2, L'\\');
-    out.push_back(L'\"');
-    return out;
-}
-
-namespace {
-
-class WindowsProcessTree {
-public:
-    WindowsProcessTree() {
-        handle_ = CreateJobObjectW(nullptr, nullptr);
-        if (!handle_) return;
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(handle_, JobObjectExtendedLimitInformation,
-                                     &limits, sizeof(limits))) {
-            CloseHandle(handle_);
-            handle_ = nullptr;
-        }
-    }
-
-    ~WindowsProcessTree() {
-        if (handle_) CloseHandle(handle_);
-    }
-
-    WindowsProcessTree(const WindowsProcessTree&) = delete;
-    WindowsProcessTree& operator=(const WindowsProcessTree&) = delete;
-
-    bool TryAssign(HANDLE process, std::wstring& error) {
-        if (!handle_) {
-            error = L"无法创建 Windows 进程树容器";
-            return false;
-        }
-        if (!AssignProcessToJobObject(handle_, process)) {
-            error = LastErrorMessage();
-            return false;
-        }
-        assigned_ = true;
-        return true;
-    }
-
-    bool Terminate(DWORD exitCode) const {
-        return assigned_ && TerminateJobObject(handle_, exitCode);
-    }
-
-private:
-    HANDLE handle_ = nullptr;
-    bool assigned_ = false;
-};
-
-}  // namespace
-
-ProcessResult RunProcess(
-    const fs::path& executable,
-    const std::vector<std::wstring>& arguments,
-    const fs::path& logPath,
-    std::atomic<bool>* stopRequested,
-    std::chrono::milliseconds timeout,
-    const std::function<void()>& progress) {
-    ProcessResult result;
-    fs::create_directories(logPath.parent_path());
-    SECURITY_ATTRIBUTES logSecurity{};
-    logSecurity.nLength = sizeof(logSecurity);
-    logSecurity.bInheritHandle = TRUE;
-    HANDLE log = CreateFileW(
-        logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &logSecurity, CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (log == INVALID_HANDLE_VALUE) {
-        result.error = L"无法创建日志：" + LastErrorMessage();
-        return result;
-    }
-
-    std::wstring command = QuoteCommandLineArgument(executable.wstring());
-    for (const auto& arg : arguments) {
-        command.push_back(L' ');
-        command += QuoteCommandLineArgument(arg);
-    }
-    std::vector<wchar_t> buffer(command.begin(), command.end());
-    buffer.push_back(L'\0');
-
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    startup.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    startup.wShowWindow = SW_HIDE;
-    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    startup.hStdOutput = log;
-    startup.hStdError = log;
-    PROCESS_INFORMATION process{};
-    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
-    BOOL created = CreateProcessW(
-        executable.c_str(), buffer.data(), nullptr, nullptr, TRUE, flags, nullptr,
-        logPath.parent_path().c_str(), &startup, &process);
-    CloseHandle(log);
-    if (!created) {
-        result.error = L"无法启动进程：" + LastErrorMessage();
-        return result;
-    }
-    result.started = true;
-
-    WindowsProcessTree processTree;
-    std::wstring containmentError;
-    if (!processTree.TryAssign(process.hProcess, containmentError)) {
-        LogWarning("Blender process-tree containment unavailable; continuing without it: " +
-                   WideToUtf8(containmentError));
-    }
-    auto terminateAndWait = [&](DWORD exitCode) {
-        bool terminated = processTree.Terminate(exitCode) ||
-            TerminateProcess(process.hProcess, exitCode);
-        if (!terminated) {
-            std::wstring terminateError = LastErrorMessage();
-            if (!result.error.empty()) result.error += L"；";
-            result.error += L"无法终止 Blender：" + terminateError;
-        }
-        DWORD wait = WaitForSingleObject(process.hProcess, 5000);
-        if (wait != WAIT_OBJECT_0 && result.error.empty())
-            result.error = L"等待 Blender 退出超时";
-    };
-    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
-        result.error = L"无法恢复 Blender 进程：" + LastErrorMessage();
-        terminateAndWait(90);
-    }
-
-    if (result.error.empty()) {
-        auto deadline = timeout > std::chrono::milliseconds::zero()
-            ? std::chrono::steady_clock::now() + timeout
-            : std::chrono::steady_clock::time_point::max();
-        for (;;) {
-            if (stopRequested && stopRequested->load()) {
-                result.error = L"任务因应用退出而中止";
-                terminateAndWait(92);
-                break;
-            }
-            DWORD wait = WaitForSingleObject(
-                process.hProcess,
-                progress ? 100 : timeout > std::chrono::milliseconds::zero() ? 250 :
-                    stopRequested ? 500 : INFINITE);
-            if (wait == WAIT_OBJECT_0) break;
-            if (wait == WAIT_FAILED) {
-                result.error = LastErrorMessage();
-                terminateAndWait(93);
-                break;
-            }
-            if (std::chrono::steady_clock::now() >= deadline) {
-                result.timedOut = true;
-                result.error = L"Blender 首次无界面初始化超时";
-                terminateAndWait(94);
-                break;
-            }
-            if (progress) progress();
-        }
-    }
-    if (progress) progress();
-    GetExitCodeProcess(process.hProcess, &result.exitCode);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    return result;
-}
-
 std::string ReadFileTail(const fs::path& path, uint64_t maximumBytes) {
     File input = File::OpenRead(path);
     if (!input) return {};
@@ -277,45 +86,9 @@ std::string ReadFileTail(const fs::path& path, uint64_t maximumBytes) {
 }
 
 
-std::string WideToUtf8(const std::wstring& value) {
-    if (value.empty()) return {};
-    int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-                                   nullptr, 0, nullptr, nullptr);
-    std::string output(static_cast<size_t>(size), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()),
-                        output.data(), size, nullptr, nullptr);
-    return output;
-}
-
-std::wstring Utf8ToWide(const std::string& value) {
-    if (value.empty()) return {};
-    int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-                                   static_cast<int>(value.size()), nullptr, 0);
-    if (size <= 0) return L"";
-    std::wstring output(static_cast<size_t>(size), L'\0');
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-                        static_cast<int>(value.size()), output.data(), size);
-    return output;
-}
-
-std::wstring LastErrorMessage(DWORD code) {
-    wchar_t* message = nullptr;
-    DWORD size = FormatMessageW(
-        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
-            FORMAT_MESSAGE_IGNORE_INSERTS,
-        nullptr, code, 0, reinterpret_cast<wchar_t*>(&message), 0, nullptr);
-    std::wstring output = size ? std::wstring(message, size) : L"Windows 错误 " + std::to_wstring(code);
-    if (message) LocalFree(message);
-    while (!output.empty() && (output.back() == L'\r' || output.back() == L'\n')) output.pop_back();
-    return output;
-}
-
 std::string NewRandomHex(size_t bytes) {
     std::vector<unsigned char> data(bytes);
-    if (BCryptGenRandom(nullptr, data.data(), static_cast<ULONG>(data.size()),
-                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
-        throw std::runtime_error("BCryptGenRandom failed");
-    }
+    FillRandomBytes(data.data(), data.size());
     static constexpr char kHex[] = "0123456789abcdef";
     std::string text;
     for (unsigned char value : data) {
@@ -330,10 +103,7 @@ std::string NewInviteCode() {
     constexpr uint32_t range = 1000000;
     constexpr uint32_t limit = UINT32_MAX - (UINT32_MAX % range);
     do {
-        if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&value), sizeof(value),
-                            BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
-            throw std::runtime_error("BCryptGenRandom failed");
-        }
+        FillRandomBytes(&value, sizeof(value));
     } while (value >= limit);
     char code[7]{};
     std::snprintf(code, sizeof(code), "%06u", value % range);
@@ -606,31 +376,6 @@ bool ParseFrameSelection(
     return !selectedFrames.empty();
 }
 
-File File::OpenRead(const fs::path& path) {
-    return File(CreateFileW(path.c_str(), GENERIC_READ,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
-}
-
-File File::Create(const fs::path& path) {
-    return File(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-}
-
-File File::OpenWrite(const fs::path& path) {
-    return File(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
-                            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
-}
-
-bool File::Read(void* data, size_t size, size_t& read) {
-    DWORD count = 0;
-    const BOOL ok = ReadFile(handle_, data,
-                             static_cast<DWORD>(std::min<size_t>(size, 64u << 20)), &count,
-                             nullptr);
-    read = count;
-    return ok != FALSE;
-}
-
 bool File::ReadExact(void* data, size_t size) {
     auto* bytes = static_cast<char*>(data);
     while (size) {
@@ -640,34 +385,6 @@ bool File::ReadExact(void* data, size_t size) {
         size -= read;
     }
     return true;
-}
-
-bool File::Write(const void* data, size_t size) {
-    const auto* bytes = static_cast<const char*>(data);
-    while (size) {
-        DWORD written = 0;
-        const DWORD wanted = static_cast<DWORD>(std::min<size_t>(size, 64u << 20));
-        if (!WriteFile(handle_, bytes, wanted, &written, nullptr) || written == 0) return false;
-        bytes += written;
-        size -= written;
-    }
-    return true;
-}
-
-bool File::Seek(uint64_t offset) {
-    LARGE_INTEGER position{};
-    position.QuadPart = static_cast<LONGLONG>(offset);
-    return SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN) != FALSE;
-}
-
-uint64_t File::Size() const {
-    LARGE_INTEGER size{};
-    return GetFileSizeEx(handle_, &size) ? static_cast<uint64_t>(size.QuadPart) : 0;
-}
-
-void File::Close() {
-    if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
-    handle_ = INVALID_HANDLE_VALUE;
 }
 
 bool ReadFileText(const fs::path& path, std::string& contents) {
@@ -694,101 +411,34 @@ bool WriteFileText(const fs::path& path, std::string_view contents) {
 }
 
 bool WriteFileAtomic(const fs::path& path, std::string_view contents,
-                     std::wstring& error, bool durable) {
+                     std::wstring& error, bool durable, bool secret) {
     std::error_code ignored;
     fs::create_directories(path.parent_path(), ignored);
     fs::path temporary = path;
     temporary += L".tmp";
     {
-        File output = File::Create(temporary);
+        File output = secret ? File::CreatePrivate(temporary) : File::Create(temporary);
         if (!output || !output.Write(contents) || (durable && !output.Flush())) {
             error = L"无法写入文件：" + path.wstring() + L"（" + LastErrorMessage() + L"）";
             output.Close();
-            DeleteFileW(temporary.c_str());
+            RemoveFile(temporary);
             return false;
         }
     }
-    if (!MoveFileExW(temporary.c_str(), path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MovePath(temporary, path, MoveMode::ReplaceDurable)) {
         error = L"无法替换文件：" + LastErrorMessage();
-        DeleteFileW(temporary.c_str());
+        RemoveFile(temporary);
         return false;
     }
     return true;
 }
 
-namespace {
-
-std::string HexDigest(const unsigned char* digest, size_t size) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string text(size * 2, '0');
-    for (size_t index = 0; index < size; ++index) {
-        text[index * 2] = kHex[digest[index] >> 4];
-        text[index * 2 + 1] = kHex[digest[index] & 15];
-    }
-    return text;
-}
-
-std::string HashWithKey(const std::string* key, std::string_view value) {
-    BCRYPT_ALG_HANDLE algorithm = nullptr;
-    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr,
-                                    key ? BCRYPT_ALG_HANDLE_HMAC_FLAG : 0) != 0)
-        return {};
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    std::array<unsigned char, 32> digest{};
-    bool ok = BCryptCreateHash(
-        algorithm, &hash, nullptr, 0,
-        key ? reinterpret_cast<PUCHAR>(const_cast<char*>(key->data())) : nullptr,
-        key ? static_cast<ULONG>(key->size()) : 0, 0) == 0;
-    ok = ok && BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<char*>(value.data())),
-                              static_cast<ULONG>(value.size()), 0) == 0;
-    ok = ok && BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0) == 0;
-    if (hash) BCryptDestroyHash(hash);
-    BCryptCloseAlgorithmProvider(algorithm, 0);
-    return ok ? HexDigest(digest.data(), digest.size()) : std::string{};
-}
-
-}  // namespace
-
-Sha256::Sha256() {
-    BCRYPT_ALG_HANDLE algorithm = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    ok_ = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
-        BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) == 0;
-    algorithm_ = algorithm;
-    hash_ = hash;
-}
-
-Sha256::~Sha256() {
-    if (hash_) BCryptDestroyHash(static_cast<BCRYPT_HASH_HANDLE>(hash_));
-    if (algorithm_) BCryptCloseAlgorithmProvider(static_cast<BCRYPT_ALG_HANDLE>(algorithm_), 0);
-}
-
-bool Sha256::Update(const void* data, size_t size) {
-    const auto* bytes = static_cast<const unsigned char*>(data);
-    while (ok_ && size) {
-        const ULONG chunk = static_cast<ULONG>(std::min<size_t>(size, 1u << 30));
-        ok_ = BCryptHashData(static_cast<BCRYPT_HASH_HANDLE>(hash_),
-                             const_cast<PUCHAR>(bytes), chunk, 0) == 0;
-        bytes += chunk;
-        size -= chunk;
-    }
-    return ok_;
-}
-
-std::string Sha256::Finish() {
-    std::array<unsigned char, 32> digest{};
-    ok_ = ok_ && BCryptFinishHash(static_cast<BCRYPT_HASH_HANDLE>(hash_), digest.data(),
-                                  static_cast<ULONG>(digest.size()), 0) == 0;
-    return ok_ ? HexDigest(digest.data(), digest.size()) : std::string{};
-}
-
 std::string Sha256Prefix(std::string_view value, size_t chars) {
-    return HashWithKey(nullptr, value).substr(0, chars);
+    return HashSha256(nullptr, value).substr(0, chars);
 }
 
 std::string HmacSha256(const std::string& key, const std::string& value) {
-    return HashWithKey(&key, value);
+    return HashSha256(&key, value);
 }
 
 std::string Sha256File(const fs::path& path, std::atomic<bool>* stopRequested) {
@@ -840,14 +490,8 @@ std::string CopyFileWithSha256(const fs::path& source, const fs::path& destinati
         }
     }
     output.Close();
-    DeleteFileW(destination.c_str());
+    RemoveFile(destination);
     return {};
-}
-
-fs::path ExecutablePath() {
-    std::vector<wchar_t> path(32768);
-    DWORD size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    return fs::path(std::wstring(path.data(), size));
 }
 
 fs::path ExecutableDirectory() {
@@ -880,35 +524,19 @@ bool IsNewerAppVersion(const std::string& candidate, const std::string& current)
     return candidateParts && currentParts && *candidateParts > *currentParts;
 }
 
-fs::path DefaultDataDirectory() {
-    // FOLDERID_LocalAppData, defined locally instead of linking libuuid.
-    constexpr KNOWNFOLDERID kLocalAppData = {
-        0xf1b32785, 0x6fba, 0x4fcf, {0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91}};
-    PWSTR value = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(kLocalAppData, 0, nullptr, &value))) {
-        fs::path result = fs::path(value) / L"RenderMesh";
-        CoTaskMemFree(value);
-        return result;
-    }
-    return ExecutableDirectory() / L"data";
-}
-
-double IdleSeconds() {
-    LASTINPUTINFO info{};
-    info.cbSize = sizeof(info);
-    if (!GetLastInputInfo(&info)) return 0;
-    // Both values deliberately use the 32-bit tick domain. Unsigned subtraction
-    // remains correct across GetTickCount's 49.7-day rollover.
-    DWORD elapsed = GetTickCount() - info.dwTime;
-    return static_cast<double>(elapsed) / 1000.0;
-}
-
 bool IsComputerIdleForSharedWork(double idleSeconds, int idleAfterSeconds) {
     return idleAfterSeconds >= 1 && idleSeconds >= idleAfterSeconds;
 }
 
+void EnsureDataDirectory(const fs::path& dataDir) {
+    std::error_code ignored;
+    if (fs::exists(dataDir, ignored)) return;
+    if (fs::create_directories(dataDir, ignored)) ProtectPrivateDirectory(dataDir);
+}
+
 void InitializeLogging(const fs::path& dataDir) {
     std::scoped_lock lock(gLogMutex);
+    EnsureDataDirectory(dataDir);
     gLogDirectory = dataDir / L"logs";
     std::error_code ignored;
     fs::create_directories(gLogDirectory, ignored);
@@ -922,42 +550,6 @@ void LogError(const std::string& message) { WriteLogLine("ERROR", message); }
 fs::path CurrentLogPath() {
     std::scoped_lock lock(gLogMutex);
     return gLogPath;
-}
-
-HardwareInfo QueryHardwareInfo() {
-    HardwareInfo result;
-    wchar_t cpu[512]{};
-    DWORD cpuBytes = sizeof(cpu);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE,
-                     L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
-                     L"ProcessorNameString", RRF_RT_REG_SZ, nullptr, cpu, &cpuBytes) ==
-        ERROR_SUCCESS) {
-        result.cpuModel = TrimAscii(WideToUtf8(cpu));
-    }
-    if (result.cpuModel.empty()) result.cpuModel = "Unknown CPU";
-
-    IDXGIFactory1* factory = nullptr;
-    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),
-                                     reinterpret_cast<void**>(&factory)))) {
-        for (UINT index = 0;; ++index) {
-            IDXGIAdapter1* adapter = nullptr;
-            HRESULT status = factory->EnumAdapters1(index, &adapter);
-            if (status == DXGI_ERROR_NOT_FOUND) break;
-            if (FAILED(status)) break;
-            DXGI_ADAPTER_DESC1 description{};
-            if (SUCCEEDED(adapter->GetDesc1(&description)) &&
-                !(description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-                std::string name = TrimAscii(WideToUtf8(description.Description));
-                if (!name.empty() &&
-                    std::find(result.gpuModels.begin(), result.gpuModels.end(), name) ==
-                        result.gpuModels.end())
-                    result.gpuModels.push_back(std::move(name));
-            }
-            adapter->Release();
-        }
-        factory->Release();
-    }
-    return result;
 }
 
 ConfigStore::ConfigStore(fs::path dataDir)
@@ -979,7 +571,7 @@ void NormalizeRenderSoftwareProfiles(Config& config) {
     });
     if (config.renderSoftwareProfiles.empty()) {
         config.renderSoftwareProfiles.push_back({
-            "default-blender", "Blender", "Windows", "Blender", config.blenderPath});
+            "default-blender", "Blender", kPlatformName, "Blender", config.blenderPath});
     }
     auto selected = std::find_if(
         config.renderSoftwareProfiles.begin(), config.renderSoftwareProfiles.end(),
@@ -1015,10 +607,7 @@ bool SetActiveProfileExecutable(
 Config ConfigStore::Load() {
     Config config;
     config.projectStoragePath = dataDir_;
-    wchar_t hostname[256]{};
-    DWORD hostnameSize = 256;
-    GetComputerNameW(hostname, &hostnameSize);
-    config.nodeName = WideToUtf8(std::wstring(hostname, hostnameSize));
+    config.nodeName = ComputerName();
     config.nodeId = NewRandomHex(16);
     config.inviteCode = NewInviteCode();
     config.clusterToken = NewRandomHex(16);
@@ -1048,7 +637,7 @@ Config ConfigStore::Load() {
             RenderSoftwareProfile profile;
             profile.id = row.value("id", "");
             profile.name = row.value("name", "");
-            profile.renderSystem = row.value("render_system", "Windows");
+            profile.renderSystem = row.value("render_system", kPlatformName);
             profile.renderSoftware = row.value("render_software", "Blender");
             profile.installPath = Utf8ToWide(row.value("install_path", ""));
             config.renderSoftwareProfiles.push_back(std::move(profile));
@@ -1066,6 +655,7 @@ Config ConfigStore::Load() {
         config.autoStart = data.value("auto_start", false);
         config.silentAutoStart = config.autoStart &&
             data.value("silent_auto_start", false);
+        config.preventSleepWhileSharing = data.value("prevent_sleep_while_sharing", true);
         config.projectStoragePath = Utf8ToWide(
             data.value("project_storage_path",
                        WideToUtf8(dataDir_.wstring())));
@@ -1120,10 +710,13 @@ bool ConfigStore::Save(const Config& config, std::wstring& error) {
         {"close_behavior", normalized.closeBehavior},
         {"auto_start", normalized.autoStart},
         {"silent_auto_start", normalized.silentAutoStart},
+        {"prevent_sleep_while_sharing", normalized.preventSleepWhileSharing},
         {"project_storage_path",
          WideToUtf8(normalized.projectStoragePath.wstring())},
     };
-    return WriteFileAtomic(configPath_, data.dump(2), error);
+    // config.json contains the cluster credential.
+    EnsureDataDirectory(dataDir_);
+    return WriteFileAtomic(configPath_, data.dump(2), error, false, true);
 }
 
 bool ValidateFramePackageCompletion(
@@ -1175,9 +768,7 @@ bool WriteResultBundle(
         }
         requiredBytes += size;
     }
-    ULARGE_INTEGER freeBytes{};
-    if (!GetDiskFreeSpaceExW(destination.parent_path().c_str(), &freeBytes, nullptr, nullptr) ||
-        freeBytes.QuadPart < requiredBytes) {
+    if (FreeDiskBytes(destination.parent_path()).value_or(0) < requiredBytes) {
         error = L"结果文件包所在磁盘空间不足";
         return false;
     }
@@ -1187,7 +778,7 @@ bool WriteResultBundle(
     auto fail = [&](const wchar_t* message) {
         error = message;
         output.Close();
-        DeleteFileW(temporary.c_str());
+        RemoveFile(temporary);
         return false;
     };
     if (!output) return fail(L"无法创建结果文件包");
@@ -1213,10 +804,9 @@ bool WriteResultBundle(
         }
     }
     output.Close();
-    if (!MoveFileExW(temporary.c_str(), destination.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MovePath(temporary, destination, MoveMode::ReplaceDurable)) {
         error = LastErrorMessage();
-        DeleteFileW(temporary.c_str());
+        RemoveFile(temporary);
         return false;
     }
     return true;

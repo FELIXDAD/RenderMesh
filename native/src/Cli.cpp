@@ -22,6 +22,7 @@ constexpr int kExitNotRunning = 3;
 
 // ------------------------------------------------------------------ output
 
+#ifdef _WIN32
 // A GUI-subsystem program has no console of its own. Write to redirected
 // handles (pipes and files from scripts or agents) directly; otherwise attach
 // to the console of the parent process.
@@ -65,6 +66,19 @@ private:
     HANDLE err_ = nullptr;
     bool attached_ = false;
 };
+#else
+class Output {
+public:
+    void Out(std::string_view text) { Write(stdout, text); }
+    void Err(std::string_view text) { Write(stderr, text); }
+
+private:
+    static void Write(FILE* stream, std::string_view text) {
+        std::fwrite(text.data(), 1, text.size(), stream);
+        std::fflush(stream);
+    }
+};
+#endif
 
 // ------------------------------------------------------------------ help
 
@@ -207,11 +221,29 @@ const CommandHelp kCommandHelp[] = {
 )"},
 };
 
+// The help is written for Windows. Other systems have no ".exe" suffix, no
+// %LOCALAPPDATA% and no console that a desktop program must attach to.
+std::string PlatformText(std::string text) {
+#ifndef _WIN32
+    auto replaceAll = [&](std::string_view from, std::string_view to) {
+        for (size_t at = 0; (at = text.find(from, at)) != std::string::npos; at += to.size())
+            text.replace(at, from.size(), to);
+    };
+    const size_t console = text.find("  In cmd.exe, use");
+    const size_t consoleEnd = text.find("  Use \"RenderMesh.exe help <command>\"");
+    if (console != std::string::npos && consoleEnd != std::string::npos)
+        text.erase(console, consoleEnd - console);
+    replaceAll("RenderMesh.exe", "RenderMesh");
+    replaceAll("%LOCALAPPDATA%\\RenderMesh", "~/Library/Application Support/RenderMesh");
+#endif
+    return text;
+}
+
 std::string GeneralHelp() {
     std::string text = kGeneralHelp;
     const size_t token = text.find("%VERSION%");
     text.replace(token, 9, kRenderMeshAppVersion);
-    return text;
+    return PlatformText(std::move(text));
 }
 
 // ------------------------------------------------------------------ arguments
@@ -235,7 +267,7 @@ const std::set<std::string> kValueOptions = {
     "--data-dir", "--name", "--frames", "--step", "--package", "--test-frames", "--port"};
 const std::set<std::string> kFlagOptions = {"--json", "--ignore-warnings", "--wait"};
 
-Arguments Parse(int count, LPWSTR* values) {
+Arguments Parse(int count, wchar_t** values) {
     Arguments arguments;
     arguments.dataDir = DefaultDataDirectory();
     arguments.command = WideToUtf8(values[1]);
@@ -359,8 +391,7 @@ private:
 std::string FormatTime(int64_t milliseconds) {
     if (milliseconds <= 0) return "-";
     const auto seconds = static_cast<time_t>(milliseconds / 1000);
-    std::tm local{};
-    localtime_s(&local, &seconds);
+    const std::tm local = LocalTime(seconds);
     char text[32]{};
     std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &local);
     return text;
@@ -475,7 +506,7 @@ int Submit(const Arguments& arguments, Reporter& reporter, LocalNode& node,
     if (arguments.flags.contains("--wait")) {
         // Wait while the copy goes to the participating computers.
         while (job.value("stage", "") == "uploading") {
-            Sleep(1000);
+            SleepMilliseconds(1000);
             if (!node.Call("GET", "/v5/local/job?id=" + id, {}, reply, error, code))
                 return reporter.Failure(kExitNotRunning, error);
             if (!reply.value("ok", false))
@@ -543,7 +574,7 @@ bool IsCommandLineCommand(const std::wstring& argument) {
                                      argument != L"serve");
 }
 
-int RunCommandLine(int count, LPWSTR* values) {
+int RunCommandLine(int count, wchar_t** values) {
     Output output;
     Arguments arguments = Parse(count, values);
     Reporter reporter(output, arguments.json);
@@ -554,7 +585,10 @@ int RunCommandLine(int count, LPWSTR* values) {
         if (!arguments.positional.empty()) {
             const std::string topic = WideToUtf8(arguments.positional.front());
             for (const auto& entry : kCommandHelp)
-                if (topic == entry.name) return reporter.Success({{"help", entry.text}}, entry.text);
+                if (topic == entry.name) {
+                    const std::string text = PlatformText(entry.text);
+                    return reporter.Success({{"help", text}}, text);
+                }
             return reporter.Failure(kExitUsage, "There is no command \"" + topic + "\".");
         }
         const std::string text = GeneralHelp();
@@ -568,13 +602,13 @@ int RunCommandLine(int count, LPWSTR* values) {
         "resume", "retry", "delete"};
     if (!known.contains(command))
         return reporter.Failure(kExitUsage, "There is no command \"" + command +
-                                "\". Run \"RenderMesh.exe help\".");
+                                PlatformText("\". Run \"RenderMesh.exe help\"."));
 
     const bool needsTarget = command != "status" && command != "jobs";
     if (needsTarget && arguments.positional.size() != 1)
         return reporter.Failure(kExitUsage, "The command \"" + command +
-                                "\" needs one argument. Run \"RenderMesh.exe help " + command +
-                                "\".");
+                                PlatformText("\" needs one argument. Run \"RenderMesh.exe help ") +
+                                command + "\".");
     if (!needsTarget && !arguments.positional.empty())
         return reporter.Failure(kExitUsage, "The command \"" + command +
                                 "\" does not use arguments.");

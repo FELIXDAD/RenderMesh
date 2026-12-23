@@ -49,10 +49,7 @@ std::wstring BlenderReadinessKey(const fs::path& blender) {
         resolved = fs::absolute(blender, error);
     }
     if (error) resolved = blender;
-    std::wstring key = resolved.wstring();
-    std::transform(key.begin(), key.end(), key.begin(), [](wchar_t value) {
-        return static_cast<wchar_t>(std::towlower(value));
-    });
+    std::wstring key = FoldPathCase(resolved.wstring());
     error.clear();
     auto modified = fs::last_write_time(blender, error);
     if (!error) key += L"|" + std::to_wstring(
@@ -96,10 +93,12 @@ bool EnsureBlenderReady(
     fs::remove(readyMarker.wstring() + L".tmp", removeError);
     ProcessResult process = RunProcess(
         blender, BlenderBootstrapArguments(script, readyMarker), log, stopRequested,
-        std::chrono::seconds(15));
+        kBlenderFirstLaunchTimeout);
     if (!process.started || process.exitCode != 0) {
         if (process.timedOut) {
-            error = L"Blender 首次无界面初始化超过 15 秒，进程已终止。日志：" + log.wstring();
+            error = L"Blender 首次无界面初始化超过 " +
+                std::to_wstring(kBlenderFirstLaunchTimeout.count()) +
+                L" 秒，进程已终止。日志：" + log.wstring();
         } else if (!process.error.empty()) {
             error = L"Blender 首次无界面初始化失败：" + process.error + L"。日志：" +
                 log.wstring();
@@ -489,7 +488,7 @@ def enable_cycles_gpu():
     preferences = bpy.context.preferences.addons['cycles'].preferences
     preferred = getattr(preferences, 'compute_device_type', 'NONE')
     backends = []
-    for backend in (preferred, 'OPTIX', 'CUDA', 'HIP', 'ONEAPI'):
+    for backend in (preferred, 'OPTIX', 'CUDA', 'HIP', 'ONEAPI', 'METAL'):
         if backend and backend != 'NONE' and backend not in backends:
             backends.append(backend)
     failures = []
@@ -576,28 +575,53 @@ completed = []
 artifacts = {}
 started_at = {}
 ended_at = {}
+active_frame = None
 error = ''
 primary_dir = os.path.join(output_dir, 'primary')
 compositor_root = os.path.join(output_dir, 'compositor')
 os.makedirs(primary_dir, exist_ok=True)
-kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
-kernel32.CreateMutexW.restype = ctypes.c_void_p
-kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-kernel32.WaitForSingleObject.restype = ctypes.c_uint32
-kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
-kernel32.ReleaseMutex.restype = ctypes.c_int
-kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-kernel32.CloseHandle.restype = ctypes.c_int
-phase_mutex = kernel32.CreateMutexW(None, False, phase_mutex_name)
-if not phase_mutex:
-    raise OSError(ctypes.get_last_error(), 'Unable to open RenderMesh frame phase mutex')
+if os.name == 'nt':
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    kernel32.ReleaseMutex.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    phase_mutex = kernel32.CreateMutexW(None, False, phase_mutex_name)
+    if not phase_mutex:
+        raise OSError(ctypes.get_last_error(), 'Unable to open RenderMesh frame phase mutex')
+
+    def lock_frame_phase():
+        if kernel32.WaitForSingleObject(phase_mutex, 0xffffffff) not in (0, 0x80):
+            raise OSError(ctypes.get_last_error(), 'Unable to lock RenderMesh frame phase mutex')
+
+    def unlock_frame_phase():
+        kernel32.ReleaseMutex(phase_mutex)
+
+    def close_frame_phase():
+        kernel32.CloseHandle(phase_mutex)
+else:
+    # The argument is a lock file; the system drops the lock when Blender ends.
+    import fcntl
+    phase_file = open(phase_mutex_name, 'a')
+
+    def lock_frame_phase():
+        fcntl.flock(phase_file, fcntl.LOCK_EX)
+
+    def unlock_frame_phase():
+        fcntl.flock(phase_file, fcntl.LOCK_UN)
+
+    def close_frame_phase():
+        phase_file.close()
 
 def enable_cycles_gpu():
     preferences = bpy.context.preferences.addons['cycles'].preferences
     preferred = getattr(preferences, 'compute_device_type', 'NONE')
     backends = []
-    for backend in (preferred, 'OPTIX', 'CUDA', 'HIP', 'ONEAPI'):
+    for backend in (preferred, 'OPTIX', 'CUDA', 'HIP', 'ONEAPI', 'METAL'):
         if backend and backend != 'NONE' and backend not in backends:
             backends.append(backend)
     failures = []
@@ -686,10 +710,9 @@ try:
     if scene.render.engine == 'CYCLES' and getattr(scene.cycles, 'device', 'CPU') == 'GPU':
         print('RenderMesh Cycles GPU: ' + ', '.join(enable_cycles_gpu()))
     for index, frame in enumerate(frames):
-        if kernel32.WaitForSingleObject(phase_mutex, 0xffffffff) not in (0, 0x80):
-            raise OSError(ctypes.get_last_error(), 'Unable to lock RenderMesh frame phase mutex')
+        lock_frame_phase()
         if os.path.exists(stop_path):
-            kernel32.ReleaseMutex(phase_mutex)
+            unlock_frame_phase()
             break
         active_frame = int(frame)
         started_at[str(active_frame)] = time.time_ns() // 1000000
@@ -742,7 +765,7 @@ try:
         print(f'RENDERMESH_FRAME_END {active_frame} completed', flush=True)
         persist()
         active_frame = None
-        kernel32.ReleaseMutex(phase_mutex)
+        unlock_frame_phase()
 except Exception:
     error = traceback.format_exc()
     if active_frame is not None:
@@ -750,7 +773,7 @@ except Exception:
     persist()
     raise
 persist()
-kernel32.CloseHandle(phase_mutex)
+close_frame_phase()
 )PY";
 
 constexpr size_t kMaxFrameLogBytes = 4 * 1024 * 1024;
@@ -862,31 +885,15 @@ public:
     std::wstring_view ProjectExtension() const override { return L".blend"; }
 
     fs::path LocateExecutable(const Config& config) const override {
-        std::vector<fs::path> candidates;
-        if (!config.blenderPath.empty()) {
-            if (Lowercase(config.blenderPath.filename().wstring()) == L"blender-launcher.exe")
-                candidates.push_back(config.blenderPath.parent_path() / L"blender.exe");
-            candidates.push_back(config.blenderPath);
-        }
-        candidates.push_back(ExecutableDirectory() / L"Blender" / L"blender.exe");
-        wchar_t found[MAX_PATH]{};
-        if (SearchPathW(nullptr, L"blender.exe", nullptr, MAX_PATH, found, nullptr) > 0)
-            candidates.emplace_back(found);
-        for (const wchar_t* variable : {L"ProgramFiles", L"ProgramFiles(x86)"}) {
-            wchar_t root[MAX_PATH]{};
-            if (!GetEnvironmentVariableW(variable, root, MAX_PATH)) continue;
-            std::error_code ec;
-            std::vector<fs::path> installs;
-            for (const auto& entry :
-                 fs::directory_iterator(fs::path(root) / L"Blender Foundation", ec)) {
-                fs::path executable = entry.path() / L"blender.exe";
-                if (fs::is_regular_file(executable, ec)) installs.push_back(executable);
-            }
-            std::sort(installs.rbegin(), installs.rend());
-            candidates.insert(candidates.end(), installs.begin(), installs.end());
-        }
         std::error_code ec;
-        for (const auto& candidate : candidates)
+        if (!config.blenderPath.empty()) {
+            const fs::path configured = ResolveBlenderExecutable(config.blenderPath);
+            if (!configured.empty()) return configured;
+            // Keep accepting an executable that was renamed by the user.
+            if (fs::is_regular_file(config.blenderPath, ec))
+                return fs::absolute(config.blenderPath, ec);
+        }
+        for (const auto& candidate : InstalledBlenderCandidates())
             if (fs::is_regular_file(candidate, ec)) return fs::absolute(candidate, ec);
         return {};
     }
@@ -894,18 +901,12 @@ public:
     bool ConfigureExecutable(Config& config, const fs::path& selectedPath,
                              std::wstring& error) const override {
         if (selectedPath.empty()) {
-            error = L"请选择 Blender 的 blender.exe";
+            error = std::wstring(L"请选择 Blender 的 ") + kBlenderSelectionName;
             return false;
         }
-        std::error_code pathError;
-        fs::path executable = selectedPath;
-        if (fs::is_directory(executable, pathError)) executable /= L"blender.exe";
-        executable = fs::absolute(executable, pathError).lexically_normal();
-        if (Lowercase(executable.filename().wstring()) == L"blender-launcher.exe")
-            executable = executable.parent_path() / L"blender.exe";
-        if (pathError || Lowercase(executable.filename().wstring()) != L"blender.exe" ||
-            !fs::is_regular_file(executable, pathError)) {
-            error = L"所选位置中没有找到 blender.exe";
+        const fs::path executable = ResolveBlenderExecutable(selectedPath);
+        if (executable.empty()) {
+            error = std::wstring(L"所选位置中没有找到 ") + kBlenderSelectionName;
             return false;
         }
         return SetActiveProfileExecutable(config, executable, error);
@@ -918,14 +919,15 @@ public:
         PreflightReport report;
         report.sourceProject = source;
         report.software = std::string(Id());
-        if (_wcsicmp(source.extension().c_str(), L".blend") != 0 ||
+        if (!SamePathName(source.extension(), L".blend") ||
             !fs::is_regular_file(source)) {
             report.summary = L"只能提交存在的 .blend 工程文件。";
             return report;
         }
         const fs::path blender = LocateExecutable(config);
         if (blender.empty()) {
-            report.summary = L"未找到 Blender。请先安装 Blender，或在设置中选择 blender.exe。";
+            report.summary = L"未找到 Blender。请先安装 Blender，或在设置中选择 " +
+                std::wstring(kBlenderSelectionName) + L"。";
             return report;
         }
         if (!EnsureBlenderReady(blender, dataDir, cancel, report.summary)) return report;
@@ -1250,7 +1252,7 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
                 readinessStop = true;
                 return;
             }
-            Sleep(25);
+            SleepMilliseconds(25);
         }
     });
     const bool blenderReady = EnsureBlenderReady(blender, outputDir, &readinessStop, error);
@@ -1270,15 +1272,10 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
     }
     fs::remove(manifest, ignored);
 
-    // The batch script holds this mutex from a frame's start until its end.
+    // The batch script holds this lock from a frame's start until its end.
     // A hard abort is only allowed while the host owns it (no frame started).
-    const std::wstring phaseMutexName =
-        L"Local\\RenderMesh-frame-phase-" + Utf8ToWide(NewRandomHex(12));
-    HANDLE phaseMutex = CreateMutexW(nullptr, FALSE, phaseMutexName.c_str());
-    if (!phaseMutex) {
-        error = L"无法创建帧阶段同步对象：" + LastErrorMessage();
-        return false;
-    }
+    const auto framePhase = FramePhaseLock::Create(outputDir, error);
+    if (!framePhase) return false;
 
     std::atomic<bool> processFinished = false;
     std::atomic<bool> processStopRequested = false;
@@ -1291,11 +1288,10 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
             if (fs::is_regular_file(stopMarker)) {
                 finishCurrentThenStop = true;
                 if (abortBeforeFirstFrame && abortBeforeFirstFrame->load()) {
-                    const DWORD phase = WaitForSingleObject(phaseMutex, 0);
-                    if (phase == WAIT_OBJECT_0 || phase == WAIT_ABANDONED) {
+                    if (framePhase->TryLock()) {
                         processStopRequested = true;
-                        while (!processFinished.load()) Sleep(5);
-                        ReleaseMutex(phaseMutex);
+                        while (!processFinished.load()) SleepMilliseconds(5);
+                        framePhase->Unlock();
                     }
                 }
                 return;
@@ -1309,7 +1305,7 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
                 WriteFileText(stopMarker, "stop");
                 return;
             }
-            Sleep(50);
+            SleepMilliseconds(50);
         }
     });
 
@@ -1378,7 +1374,7 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
         while (!processFinished.load()) {
             if (const json progress = readManifest(); progress.is_object())
                 reportFrameStarts(progress);
-            Sleep(20);
+            SleepMilliseconds(20);
         }
     });
     const ProcessResult process = RunProcess(
@@ -1386,13 +1382,12 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
         {L"--background", L"--disable-autoexec", request.project.wstring(), L"--python",
          script.wstring(), L"--", outputDir.wstring(), manifest.wstring(),
          stopMarker.wstring(), Utf8ToWide(json(frames).dump()),
-         Utf8ToWide(outputTargets.dump()), phaseMutexName},
+         Utf8ToWide(outputTargets.dump()), framePhase->Name()},
         log, &processStopRequested, std::chrono::milliseconds::zero(),
         [&] { collectProgress(false); });
     processFinished = true;
     frameStartThread.join();
     stopMarkerThread.join();
-    CloseHandle(phaseMutex);
     collectProgress(true);
     if (frameLogs.empty()) {
         // Blender failed before the first frame marker: keep its whole output.

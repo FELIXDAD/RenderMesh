@@ -1,11 +1,6 @@
 #pragma once
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#define WIN32_LEAN_AND_MEAN
-
-#include <windows.h>
+#include "Platform.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -35,7 +30,7 @@ inline constexpr int kBlenderFrameMax = 1048574;
 
 std::string WideToUtf8(const std::wstring& value);
 std::wstring Utf8ToWide(const std::string& value);
-std::wstring LastErrorMessage(DWORD code = GetLastError());
+std::wstring LastErrorMessage(SystemError code = LastSystemError());
 std::string NewRandomHex(size_t bytes);
 std::string NewInviteCode();
 bool IsInviteCode(const std::string& value);
@@ -47,16 +42,16 @@ bool ParseFrameSelection(
     const std::vector<int>& allowedFrames,
     std::vector<int>& selectedFrames,
     std::wstring& error);
-// RAII wrapper over a Win32 file handle; replaces iostreams for all file I/O.
+// RAII wrapper over a native file handle; replaces iostreams for all file I/O.
 class File {
 public:
     File() = default;
     ~File() { Close(); }
-    File(File&& other) noexcept : handle_(std::exchange(other.handle_, INVALID_HANDLE_VALUE)) {}
+    File(File&& other) noexcept : handle_(std::exchange(other.handle_, kInvalidFileHandle)) {}
     File& operator=(File&& other) noexcept {
         if (this != &other) {
             Close();
-            handle_ = std::exchange(other.handle_, INVALID_HANDLE_VALUE);
+            handle_ = std::exchange(other.handle_, kInvalidFileHandle);
         }
         return *this;
     }
@@ -67,11 +62,13 @@ public:
     static File OpenRead(const fs::path& path);
     // Truncates or creates the file for exclusive writing.
     static File Create(const fs::path& path);
+    // Like Create, but only the current user may read the file.
+    static File CreatePrivate(const fs::path& path);
     // Opens or creates the file without truncation (for resumable writes).
     static File OpenWrite(const fs::path& path);
 
-    explicit operator bool() const { return handle_ != INVALID_HANDLE_VALUE; }
-    HANDLE Handle() const { return handle_; }
+    explicit operator bool() const { return handle_ != kInvalidFileHandle; }
+    FileHandle Handle() const { return handle_; }
     // Reads up to `size` bytes; `read` is 0 at the end of the file.
     bool Read(void* data, size_t size, size_t& read);
     bool ReadExact(void* data, size_t size);
@@ -79,21 +76,23 @@ public:
     bool Write(std::string_view text) { return Write(text.data(), text.size()); }
     bool Seek(uint64_t offset);
     uint64_t Size() const;
-    bool Flush() { return FlushFileBuffers(handle_) != FALSE; }
+    // Waits until the data is on the storage device.
+    bool Flush();
     void Close();
 
 private:
-    explicit File(HANDLE handle) : handle_(handle) {}
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    explicit File(FileHandle handle) : handle_(handle) {}
+    FileHandle handle_ = kInvalidFileHandle;
 };
 
 // Reads a whole file. Returns false when it cannot be opened or read.
 bool ReadFileText(const fs::path& path, std::string& contents);
 std::string ReadFileText(const fs::path& path);
 // Writes `contents` to a temporary file and atomically replaces `path`.
-// `durable` flushes the data to disk before the replacement.
+// `durable` flushes the data to disk before the replacement. `secret` limits
+// the file to the current user.
 bool WriteFileAtomic(const fs::path& path, std::string_view contents,
-                     std::wstring& error, bool durable = false);
+                     std::wstring& error, bool durable = false, bool secret = false);
 bool WriteFileText(const fs::path& path, std::string_view contents);
 
 class Sha256 {
@@ -107,9 +106,8 @@ public:
     std::string Finish();
 
 private:
-    void* algorithm_ = nullptr;
+    [[maybe_unused]] void* algorithm_ = nullptr;
     void* hash_ = nullptr;
-    std::vector<unsigned char> object_;
     bool ok_ = false;
 };
 
@@ -123,6 +121,9 @@ std::string HmacSha256(const std::string& key, const std::string& value);
 fs::path ExecutableDirectory();
 fs::path ExecutablePath();
 fs::path DefaultDataDirectory();
+// Creates the data folder for the current user only. Leaves an existing
+// folder unchanged.
+void EnsureDataDirectory(const fs::path& dataDir);
 bool IsNewerAppVersion(const std::string& candidate, const std::string& current);
 double IdleSeconds();
 bool IsComputerIdleForSharedWork(double idleSeconds, int idleAfterSeconds);
@@ -145,7 +146,7 @@ HardwareInfo QueryHardwareInfo();
 struct RenderSoftwareProfile {
     std::string id;
     std::string name;
-    std::string renderSystem = "Windows";
+    std::string renderSystem = kPlatformName;
     std::string renderSoftware = "Blender";
     fs::path installPath;
 };
@@ -168,6 +169,8 @@ struct Config {
     std::string closeBehavior = "ask";
     bool autoStart = false;
     bool silentAutoStart = false;
+    // macOS: keep a computer that shares its power awake while it is on AC power.
+    bool preventSleepWhileSharing = true;
     fs::path projectStoragePath;
 };
 
@@ -268,12 +271,12 @@ bool PreflightReportFromJson(const json& value, PreflightReport& report);
 struct ProcessResult {
     bool started = false;
     bool timedOut = false;
-    DWORD exitCode = static_cast<DWORD>(-1);
+    uint32_t exitCode = static_cast<uint32_t>(-1);
     std::wstring error;
 };
 
-// Starts `executable` hidden with stdout/stderr redirected to `logPath`, inside
-// a kill-on-close job object. Polls `stopRequested`, an optional timeout and
+// Starts `executable` hidden with stdout/stderr redirected to `logPath`. Its
+// process tree ends when RenderMesh ends (job object or process group). Polls `stopRequested`, an optional timeout and
 // `progress` (every 100 ms when given) until the process exits.
 ProcessResult RunProcess(
     const fs::path& executable,
@@ -282,7 +285,9 @@ ProcessResult RunProcess(
     std::atomic<bool>* stopRequested = nullptr,
     std::chrono::milliseconds timeout = std::chrono::milliseconds::zero(),
     const std::function<void()>& progress = {});
+#ifdef _WIN32
 std::wstring QuoteCommandLineArgument(const std::wstring& value);
+#endif
 // Last `maximumBytes` of a text file, starting at a line boundary.
 std::string ReadFileTail(const fs::path& path, uint64_t maximumBytes);
 // Stores `executable` in the active render software profile.
