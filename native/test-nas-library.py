@@ -299,6 +299,21 @@ def part_main(farm):
           'the job writes to its own output location', second['output_directory'])
     refused = farm.origin.run('test', second['id'], '--output', farm.local, expect=1)
     log('refused: ' + refused['error'])
+    # A project that is only on this computer goes to the library once.
+    result = farm.origin.run('submit', os.path.join(farm.local, 'textures', 'project', 'shot.blend'),
+                             '--name', 'local project', '--wait')
+    local = result['job']
+    files = tree(os.path.join(farm.library, 'jobs', local['id']))
+    check(sum('/level_' in name for name in files) == 12 and
+          sum(name.endswith('/blue.png') for name in files) == 1,
+          'a local image and all files of a local sequence were copied', files)
+    farm.test(local['id'], 6)
+    farm.origin.run('start', local['id'], '--wait')
+    for frame in farm.job(local['id'])['frames']:
+        rows = read_png(frame['output'])
+        blue, level = rows[32][16], rows[32][48]
+        check(blue[2] > 240 and blue[0] < 12 and abs(level[0] - 20 * frame['frame']) <= 12,
+              f'frame {frame["frame"]} shows both local files', [blue, level])
     # Deleting removes the project copy only.
     farm.origin.run('delete', second['id'])
     time.sleep(5)

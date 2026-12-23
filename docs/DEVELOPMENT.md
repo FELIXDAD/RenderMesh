@@ -78,6 +78,23 @@ python .\native\test-cli-import.py .\native\build\Release\RenderMesh.exe "C:\Pro
 
 更多专项脚本位于 `native/test-*.ps1` 和 `native/test-*.py`。真实跨电脑渲染还需要在目标 LAN 和硬件上验证；本机回环测试不代替这一步。
 
+公司 NAS 模式需要真实的网络共享。下面的脚本只在给定的 NAS 文件夹里新建自己的子文件夹，完成后删除：
+
+```powershell
+python .\native\test-nas-library.py .\native\build\Release\RenderMesh.exe "C:\Program Files\Blender Foundation\Blender 5.2\blender.exe" Z:\_RenderMesh_test D:\RenderMeshTest main
+```
+
+最后一个参数为 `main`、`changed`（素材被修改）或 `outage`（NAS 断开），三项可以同时运行。`native/test-nas-windows.ps1` 一次运行全部检查。
+
+### 在 macOS 上编译
+
+macOS 只能交叉编译，自检、界面和渲染仍要在 Windows 上运行。把 [llvm-mingw 20260616](https://github.com/mstorsjo/llvm-mingw/releases/tag/20260616) 的 `ucrt-macos-universal` 包解压到 `tools/`，再运行：
+
+```bash
+native/build-mac.sh
+native/build-mac.sh --dev-tools
+```
+
 ## 5. 打包
 
 ```powershell
@@ -107,6 +124,8 @@ ZIP 包含 `RenderMesh.exe`、中文快速指南、项目许可证和第三方�
 | 路径 | 职责 |
 | --- | --- |
 | `native/src/Core.*` | 配置、数据类型、文件、哈希和公共逻辑 |
+| `native/src/Library.*` | 公司 NAS 模式：路径换算、共享库标识、素材清单和清理 |
+| `native/src/LibrarySelfTest.cpp` | NAS 模式自检，只编入开发版 |
 | `native/src/Http.*` | HTTP/1.1 客户端与服务端 |
 | `native/src/Node.cpp` | 节点发现、任务调度、传输、缓存、持久化和更新 |
 | `native/src/Render.hpp` | 渲染软件适配器接口 |

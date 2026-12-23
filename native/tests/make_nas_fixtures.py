@@ -8,6 +8,11 @@ The project uses one image of every kind of location:
   blue    <local>\\blue.png              only on this computer
   yellow  inside the linked file shared/char.blend, relative to that file
 Each image fills one quarter of the picture, so a missing file is visible.
+
+It also builds <local folder>/project/shot.blend, a project that is only on this
+computer: a relative image (blue, left half) and an image sequence whose red
+value is 20 times the frame number (right half). <nas folder>/batch contains two
+projects without external files.
 """
 import os
 import sys
@@ -26,6 +31,29 @@ def write_png(path, color):
     image.file_format = 'PNG'
     image.save()
     bpy.data.images.remove(image)
+
+
+def new_scene(frames):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.render.engine = 'CYCLES'
+    scene.cycles.device = 'CPU'
+    scene.cycles.samples = 1
+    scene.cycles.use_denoising = False
+    scene.render.resolution_x = scene.render.resolution_y = 64
+    scene.render.image_settings.file_format = 'PNG'
+    scene.render.image_settings.color_mode = 'RGB'
+    scene.render.image_settings.color_depth = '8'
+    scene.render.filepath = '//render/shot_####'
+    scene.view_settings.view_transform = 'Standard'
+    scene.frame_start, scene.frame_end = 1, frames
+    camera = bpy.data.objects.new('Camera', bpy.data.cameras.new('Camera'))
+    camera.data.type = 'ORTHO'
+    camera.data.ortho_scale = 2
+    camera.location = (0, 0, 5)
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    return scene
 
 
 def card(name, path, x, y):
@@ -58,28 +86,10 @@ bpy.ops.wm.save_as_mainfile(filepath=character)
 image.filepath = '//textures/yellow.png'
 bpy.ops.wm.save_as_mainfile(filepath=character)
 
-bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = new_scene(12)
 os.makedirs(shot, exist_ok=True)
 project = os.path.join(shot, 'shot.blend')
 bpy.ops.wm.save_as_mainfile(filepath=project)
-scene = bpy.context.scene
-scene.render.engine = 'CYCLES'
-scene.cycles.device = 'CPU'
-scene.cycles.samples = 1
-scene.cycles.use_denoising = False
-scene.render.resolution_x = scene.render.resolution_y = 64
-scene.render.image_settings.file_format = 'PNG'
-scene.render.image_settings.color_mode = 'RGB'
-scene.render.image_settings.color_depth = '8'
-scene.render.filepath = '//render/shot_####'
-scene.view_settings.view_transform = 'Standard'
-scene.frame_start, scene.frame_end = 1, 12
-camera = bpy.data.objects.new('Camera', bpy.data.cameras.new('Camera'))
-camera.data.type = 'ORTHO'
-camera.data.ortho_scale = 2
-camera.location = (0, 0, 5)
-scene.collection.objects.link(camera)
-scene.camera = camera
 
 write_png(os.path.join(shot, 'tex', 'red.png'), (1, 0, 0, 1))
 write_png(os.path.join(shared, 'green.png'), (0, 1, 0, 1))
@@ -115,4 +125,30 @@ bpy.ops.wm.save_as_mainfile(filepath=project)
 for item in [value for value in scene.objects if value.type == 'MESH']:
     bpy.data.objects.remove(item, do_unlink=True)
 bpy.ops.wm.save_as_mainfile(filepath=os.path.join(shot, 'later.blend'), copy=True)
+
+# A project on a disk of this computer.
+new_scene(12)
+own = os.path.join(local, 'project')
+write_png(os.path.join(own, 'blue.png'), (0, 0, 1, 1))
+for number in range(1, 13):
+    write_png(os.path.join(own, 'sequence', f'level_{number:04d}.png'),
+              (number * 20 / 255, 0, 0, 1))
+bpy.ops.wm.save_as_mainfile(filepath=os.path.join(own, 'shot.blend'))
+for name, path, x in (('Left', 'blue.png', -1), ('Right', 'sequence/level_0001.png', 0)):
+    image = card(name, os.path.join(own, *path.split('/')), x, -1)
+    image.filepath = '//' + path
+    bpy.data.objects[name].scale = (1, 2, 1)
+    bpy.data.objects[name].location = (0, 1, 0)
+image.source = 'SEQUENCE'
+for node in bpy.data.materials['Right'].node_tree.nodes:
+    if node.type == 'TEX_IMAGE':
+        node.image_user.frame_duration = 12
+        node.image_user.frame_start = 1
+        node.image_user.use_auto_refresh = True
+bpy.ops.wm.save_as_mainfile(filepath=os.path.join(own, 'shot.blend'))
+
+new_scene(2)
+for name in ('a.blend', 'b.blend'):
+    os.makedirs(os.path.join(nas, 'batch'), exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(nas, 'batch', name), copy=True)
 print('NAS_FIXTURES_OK')

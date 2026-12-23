@@ -60,6 +60,28 @@ Blender 5.2 的活动场景允许第 0 帧，RenderMesh 会正确读取、显示
 
 服务端单请求上限为 100 GiB，并在接收前检查剩余磁盘空间。上传使用可中止的数据提供器，入站流也逐块检查退出信号，并配合 5 秒无数据超时，退出不会被失联节点或持续大文件传输长期卡住。每个 Worker 原子地保留一个执行槽，缓存兼容性检查也占用该槽，避免并发请求绕过“单 Blender 进程”限制。每次派发都有新的随机 attempt token；只接受当前租约的结果，掉线重派后的旧 Worker 无法覆盖新结果。
 
+## 公司 NAS 模式
+
+共享库由 `Library.cpp` 实现，代码与本地模式分开：本地任务的上传、缓存和回传流程没有改变。
+
+```text
+提交电脑                         NAS 共享库                          工作电脑
+Blender 另存副本 ───────────► preflight/<节点>-<任务>/
+                              改名为 jobs/<任务>/  ◄──── 直接打开 ── Blender
+                              jobs/<任务>/work/<包>/ ◄── 写入图像 ──┘
+核对租约，改名发布 ─────────► outputs/<任务名>-<编号>/  ◄─ JSON 结果通知
+```
+
+- **没有共用数据库。** 每个文件只有一个写入者，写临时名再改名。`rendermesh-library.json` 保存库标识；两台电脑同时初始化时，先改名成功的一方有效。任务记录仍以提交电脑的 `jobdb` 为准，共享库里的 `job.json` 是只读副本，因此 NAS 断开时仍能查看任务和错误。
+- **路径引用。** 供其他电脑使用的路径写成 `library://`（相对共享库）、`share://`（相对同一个共享）、`net://`（其他共享）或 `path://`（无法改写的固定路径），一律用正斜杠。盘符通过 `WNetGetConnection`、`subst` 链接或 `HKCU\Network` 换算成 UNC，提权进程看不到映射盘符时也能用。
+- **工程副本。** 预检在 NAS 上的 `preflight` 里另存 `.blend`，由 Blender 改写相对路径。`preflight/<x>` 与 `jobs/<任务>` 深度相同，改名后相对路径仍然有效。只在提交电脑硬盘上的文件复制到 `assets/` 或 `tex/`；NAS 内部复制可由服务器完成。
+- **清单。** `project.json` 记录工程和每个素材的大小与修改时间，它的 SHA-256 作为任务的 `project_hash` 随任务包下发。工作电脑在每包开始、最后一帧以及每 30 秒核对一次；不一致时结束整个任务。批量脚本在首帧前还会检查 Blender 版本，以及工程引用的每个文件在本机能否读取，因为 Blender 对缺失贴图只渲染粉色而不报错。
+- **发布。** 工作电脑不写最终位置。它把图像留在 `work/<包>`，通过 `/v6/library/result` 上报文件名；提交电脑核对 attempt token 后改名发布，不再经过网络传输数据。发布期间该帧被标记为占用，不会重新派发，也不持有全局状态锁。
+- **断线。** 只有 `LibraryLoop` 线程探测 NAS，其余线程读取最近状态；12 秒无响应视为离线。离线时调度跳过 NAS 任务。已渲染的图像等待最多两分钟再发布。退出时用 `CancelSynchronousIo` 取消卡住的文件操作。
+- **能力声明。** 协议版本仍为 15。`library_id` 和 `library_ready` 作为附加字段，用 `library_proof`（HMAC）单独签名；`/health` 由完整状态证明覆盖。0.3.0 忽略这些字段。NAS 模式的节点声明 `project_cache=false`，并拒绝工程上传。
+
+接口：`/v6/library/check`（能否读取工程和写入图像）、`/v6/library/package`（派发）、`/v6/library/result`（结果）。日志与开始事件沿用 `/v1/frame-log` 和 `/v1/frame-start`。
+
 ## 持久化
 
 本机配置目录固定为：
@@ -93,6 +115,8 @@ Blender 5.2 的活动场景允许第 0 帧，RenderMesh 会正确读取、显示
 ```
 
 修改工程存储目录时，NodeApp 先停止所有写入线程，把受管目录复制到目标同卷临时目录并逐文件比较 SHA-256。任务记录先把托管路径序列化为 `storage://` 相对路径，随后由 `config.json` 的原子替换完成唯一切换；发布成功后内存路径同步换根并清理旧目录。取消、复制失败或校验失败不会改变配置指针。
+
+NAS 模式的配置为 `storage_mode`、`shared_library_path`、`shared_library_id`、`shared_library_chosen` 和 `default_output_path`。`storage_mode` 为空表示新安装尚未选择；没有这个键的旧配置按 `local` 处理。任务记录增加 `library_id`、`library_root` 和 `output_directory`，旧版本会忽略它们。
 
 `config.json` 同时保存 `render_software_profiles` 与 `last_render_software_profile_id`。每个配置包含稳定 ID、显示名称、渲染系统、渲染软件和本机安装路径。设置页的手动 Blender 路径入口直接更新当前配置的 `install_path`，然后交由同一 `FindBlender` 解析链供工程检查、预检、预览和 Worker 渲染使用。开始测试时，当前配置 ID、名称和可执行文件会写入作业元数据，本机任务包使用作业固化的路径，之后切换默认配置不会改变已经进入队列的作业。
 
