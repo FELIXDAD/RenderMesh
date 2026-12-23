@@ -290,7 +290,8 @@ Arguments Parse(int count, wchar_t** values) {
     }
     arguments.json = arguments.flags.contains("--json");
     if (auto dir = arguments.options.find("--data-dir"); dir != arguments.options.end())
-        arguments.dataDir = dir->second;
+        // Blender runs with another working directory.
+        arguments.dataDir = fs::absolute(dir->second);
     return arguments;
 }
 

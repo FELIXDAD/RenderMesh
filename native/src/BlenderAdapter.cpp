@@ -118,6 +118,39 @@ bool EnsureBlenderReady(
     return true;
 }
 
+// Projects move between Windows and macOS. A Windows project keeps backslashes
+// in relative paths and may store drive or server locations that this computer
+// cannot open. On Windows these helpers change nothing.
+const char* kPathPython = R"PY(redirected_outputs = []
+
+def foreign_path(path):
+    return os.sep == '/' and re.match(r'(?:[A-Za-z]:[\\/]|\\\\)', path or '') is not None
+
+def native_path(path):
+    return path.replace('\\', '/') if os.sep == '/' and not foreign_path(path) else path
+
+def output_location(stored, is_folder):
+    # A Windows output folder becomes a folder next to the project, so results
+    # still return to the submitting computer: C:\renders\a -> <project>/
+    # RenderMesh Output/C/renders/a.
+    if not foreign_path(stored):
+        return stored
+    parts = [part for part in re.split(r'[\\/]+', stored.replace(':', '', 1)) if part]
+    parts = [part for part in parts if part not in {'.', '..'}]
+    if stored[-1:] in '\\/':
+        parts.append('')
+    mapped = os.path.join(os.path.dirname(bpy.data.filepath), 'RenderMesh Output', *parts)
+    redirected_outputs.append({
+        'stored': stored,
+        'folder': os.path.normpath(mapped if is_folder else os.path.dirname(mapped))})
+    return mapped
+
+def path_text_key(path):
+    path = os.path.normcase(os.path.normpath(path))
+    # The default macOS file system ignores case and Unicode composition.
+    return unicodedata.normalize('NFC', path).lower() if sys.platform == 'darwin' else path
+)PY";
+
 const char* kCompositorMetadataPython = R"PY(def compositor_tree(scene):
     return (getattr(scene, 'compositing_node_group', None) or
             getattr(scene, 'node_tree', None))
@@ -163,7 +196,7 @@ def discover_compositor_outputs(scene):
                 rows.append({
                     'id': f'output-{len(rows)}',
                     'name': node.name,
-                    'directory': bpy.path.abspath(base_directory),
+                    'directory': native_path(bpy.path.abspath(output_location(base_directory, True))),
                     'outputs': output_item_labels(node),
                     'file_pattern': str(getattr(node, 'file_name', '') or ''),
                     'scene': scene.name,
@@ -187,25 +220,26 @@ def discover_compositor_outputs(scene):
 // sibling `tex` folder travel in the project bundle and keep `//tex/...`
 // relative paths; everything else that Blender can pack is packed. A project
 // that needs no change is reported as-is so the caller copies it unmodified.
-const std::string kPrepareScript = std::string(R"PY(import bpy, glob, json, os, re, sys, traceback
+const std::string kPrepareScript = std::string(R"PY(import bpy, glob, json, os, re, sys, traceback, unicodedata
 
 args = sys.argv[sys.argv.index('--') + 1:]
 report_path, prepared_path = args[0], args[1]
 ignore_warnings = len(args) > 2 and args[2] == '1'
 inspect_only = len(args) > 3 and args[3] == '1'
 warnings = []
-)PY") + kCompositorMetadataPython + R"PY(
+)PY") + kPathPython + "\n" + kCompositorMetadataPython + R"PY(
 
 source_dir = os.path.dirname(bpy.data.filepath)
-tex_root = os.path.normcase(os.path.normpath(os.path.join(source_dir, 'tex')))
+tex_root = path_text_key(os.path.join(source_dir, 'tex'))
 has_tex = os.path.isdir(tex_root)
 
 def resolve(path, item=None):
     library = getattr(item, 'library', None) if item is not None else None
-    return bpy.path.abspath(path, library=library) if library else bpy.path.abspath(path)
+    return native_path(bpy.path.abspath(path, library=library) if library
+                       else bpy.path.abspath(path))
 
 def path_key(path, item=None):
-    return os.path.normcase(os.path.normpath(resolve(path, item)))
+    return path_text_key(resolve(path, item))
 
 def inside(key, root):
     try:
@@ -230,6 +264,8 @@ def is_runtime_resource(path):
     # asset library. Another worker with the same major.minor version may have
     # Blender installed elsewhere, so accept it only when the same path suffix
     # exists in this runtime's own datafiles/assets tree.
+    if os.sep == '/':
+        key = key.replace('\\', '/')
     marker = os.sep + 'datafiles' + os.sep + 'assets' + os.sep
     index = key.lower().find(marker.lower())
     return index >= 0 and any(
@@ -326,7 +362,7 @@ def gather():
                           if path_key(path) not in packed and not os.path.exists(path)]
         row['unpacked'] = [path for path in candidates
                            if path_key(path) not in packed and os.path.exists(path)]
-        directory = os.path.normcase(os.path.normpath(os.path.dirname(row['path'])))
+        directory = path_text_key(os.path.dirname(row['path']))
         row['in_tex'] = has_tex and inside(directory, tex_root)
     return rows
 
@@ -355,7 +391,10 @@ def classify(rows):
         if row['in_tex']:
             # Shipped in the project bundle: the stored path must stay
             # relative to the .blend so it resolves next to the copy.
-            if not relative:
+            # The bundle uses composed file names (see PortablePathText).
+            composed = sys.platform != 'darwin' or \
+                unicodedata.is_normalized('NFC', row['stored'])
+            if not relative or not composed:
                 if editable(row):
                     rewrite.append(row)
                 else:
@@ -388,6 +427,24 @@ def pack(rows):
     except Exception as exc:
         warnings.append(f'pack: {exc}')
 
+def bundle_reference(path):
+    relative = os.path.relpath(path, source_dir).replace(os.sep, '/')
+    return unicodedata.normalize('NFC', relative) if sys.platform == 'darwin' else relative
+
+def primary_outputs(scene, frames):
+    stored = scene.render.filepath
+    mapped = output_location(stored, False)
+    # Blender expands the frame number, extension and templates of the path.
+    # Restore the setting: the prepared copy must keep the project unchanged.
+    if mapped != stored:
+        scene.render.filepath = mapped
+    try:
+        return {str(frame): native_path(bpy.path.abspath(scene.render.frame_path(frame=frame)))
+                for frame in frames}
+    finally:
+        if mapped != stored:
+            scene.render.filepath = stored
+
 def undefined_nodes():
     trees = list(bpy.data.node_groups)
     for collection in (bpy.data.materials, bpy.data.worlds, bpy.data.lights):
@@ -419,8 +476,7 @@ report = {
     'use_file_extension': scene.render.use_file_extension,
     'requires_gpu': engine != 'CYCLES' or cycles_device == 'GPU',
     'frame_start': frame_start, 'frame_end': frame_end, 'frame_step': frame_step,
-    'primary_outputs': {str(frame): bpy.path.abspath(scene.render.frame_path(frame=frame))
-                        for frame in range(frame_start, frame_end + 1, frame_step)},
+    'primary_outputs': primary_outputs(scene, range(frame_start, frame_end + 1, frame_step)),
     'compositor_outputs': discover_compositor_outputs(scene),
     'missing': [], 'unpacked': [], 'packed': 0, 'bundled': 0, 'warnings': warnings,
     'asset_warnings_ignored': ignore_warnings, 'validation_skipped_by_user': False,
@@ -461,7 +517,7 @@ try:
             # relative_remap=False keeps //tex/... paths valid next to the copy.
             for row in rewrite:
                 row['item'].filepath = (
-                    '//' + os.path.relpath(row['path'], source_dir).replace(os.sep, '/')
+                    '//' + bundle_reference(row['path'])
                     if row['in_tex'] else row['path'])
             bpy.ops.wm.save_as_mainfile(filepath=prepared_path, copy=True,
                                         relative_remap=False)
@@ -472,6 +528,7 @@ except Exception:
     report['validation_error'] = traceback.format_exc()
     warnings.append(report['validation_error'])
 report['warnings'] = list(dict.fromkeys(warnings))
+report['redirected_outputs'] = redirected_outputs
 with open(report_path, 'w', encoding='utf-8') as handle:
     json.dump(report, handle, ensure_ascii=False)
 )PY";
@@ -565,7 +622,7 @@ os.makedirs(os.path.dirname(destination), exist_ok=True)
 image.save_render(destination, scene=scene)
 )PY";
 
-const char* kBatchRenderScript = R"PY(import bpy, ctypes, json, os, re, shutil, sys, time, traceback
+const char* kBatchRenderScript = R"PY(import bpy, ctypes, json, os, re, shutil, sys, time, traceback, unicodedata
 args = sys.argv[sys.argv.index('--') + 1:]
 output_dir, manifest_path, stop_path, frames_json, targets_json, phase_mutex_name = args[:6]
 frames = json.loads(frames_json)
@@ -737,6 +794,8 @@ try:
                 logical = 'primary'
             else:
                 relative = os.path.relpath(path, compositor_root).replace(os.sep, '/')
+                if sys.platform == 'darwin':
+                    relative = unicodedata.normalize('NFC', relative)
                 stem, logical_extension = os.path.splitext(relative)
                 frame_pattern = rf'(?<!\d)0*{int(frame)}(?!\d)'
                 if re.search(frame_pattern, os.path.basename(stem)) is None:
@@ -1161,6 +1220,15 @@ private:
         }
         report.canIgnoreAssetWarnings = CanForceSubmitAfterPreflight(
             report.passed, report.assetWarningsIgnored, metadataValid, sourceAvailable);
+        std::wstring redirected;
+        std::set<std::wstring> redirectedFolders;
+        for (const auto& row : data.value("redirected_outputs", json::array())) {
+            const std::string stored = row.value("stored", ""), folder = row.value("folder", "");
+            report.warnings.push_back("Output path " + stored +
+                                      " is not available on this computer; using " + folder);
+            if (redirectedFolders.insert(Utf8ToWide(folder)).second)
+                redirected += L"\n• " + Utf8ToWide(stored) + L" → " + Utf8ToWide(folder);
+        }
         const auto& rows = report.missing.empty() ? report.unpacked : report.missing;
         if (report.passed) {
             size_t outputItems = 0;
@@ -1186,6 +1254,9 @@ private:
             if (report.bundledCount > 0)
                 report.summary += L"\n同级 tex 文件夹中的 " +
                     std::to_wstring(report.bundledCount) + L" 项素材会随工程包传输。";
+            if (!redirected.empty())
+                report.summary += L"\n工程的输出位置是 Windows 路径，本机无法写入；结果将保存到：" +
+                    redirected;
             if (report.assetWarningsIgnored && !rows.empty()) {
                 report.summary += L"\n已保留 " + std::to_wstring(rows.size()) +
                     L" 项素材警告；任务会按你的选择直接进入下一步。";

@@ -627,6 +627,10 @@ ProcessResult RunProcess(
 // ------------------------------------------------------------------ system
 
 double IdleSeconds() {
+#ifdef RM_DEV_TOOLS
+    // Farm tests must not depend on whether somebody uses this Mac.
+    if (const char* fixed = getenv("RENDERMESH_TEST_IDLE_SECONDS")) return std::atof(fixed);
+#endif
     double idle = -1;
     if (io_registry_entry_t entry = IOServiceGetMatchingService(
             kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))) {
