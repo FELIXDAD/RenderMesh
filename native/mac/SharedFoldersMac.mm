@@ -22,6 +22,7 @@ const SystemError kErrorNotFound = ENOENT;
 const SystemError kErrorInvalidData = EFTYPE;
 const SystemError kErrorFileTooLarge = EFBIG;
 const SystemError kErrorReadFault = EIO;
+const SystemError kErrorNotConnected = ENOTCONN;
 
 bool IsMissingError(SystemError code) { return code == ENOENT || code == ENOTDIR; }
 bool IsAccessDeniedError(SystemError code) { return code == EACCES || code == EPERM; }
@@ -32,6 +33,10 @@ namespace {
 #ifdef RM_DEV_TOOLS
 std::atomic<bool> gAllowLocalLibrary{false};
 #endif
+
+// Mount points of the shares that this process has seen.
+std::mutex gSeenMutex;
+std::set<std::string> gSeenShares;
 
 fs::path Normal(const fs::path& path) {
     fs::path normal = path.lexically_normal();
@@ -160,6 +165,10 @@ std::vector<MountedShare> MountedNetworkShares() {
         if (ParseMountSource(mounts[index].f_mntfromname, share)) shares.push_back(share);
     }
     free(mounts);
+    {
+        std::scoped_lock lock(gSeenMutex);
+        for (const auto& share : shares) gSeenShares.insert(share.folder);
+    }
 #ifdef RM_DEV_TOOLS
     // Tests without a server: "<folder>=<server>/<share>", separated by ';'.
     // A folder that is not there counts as a share that is not mounted.
@@ -206,6 +215,11 @@ fs::path NetworkShareRoot(const fs::path& path) {
     auto part = path.begin();
     if (path.is_absolute() && ++part != path.end() && *part == "Volumes" && ++part != path.end())
         return fs::path("/Volumes") / *part;
+    {
+        std::scoped_lock lock(gSeenMutex);
+        for (const auto& folder : gSeenShares)
+            if (Below(folder, path)) return folder;
+    }
 #ifdef RM_DEV_TOOLS
     if (gAllowLocalLibrary.load()) return path.root_path();
 #endif
@@ -341,9 +355,15 @@ SystemError LastNetworkError(const fs::path& path) {
 #ifdef RM_DEV_TOOLS
     if (gAllowLocalLibrary.load()) return code;
 #endif
-    // Mounted shares are in /Volumes. A missing file elsewhere is just missing.
     if (ShareOf(path)) return code;
+    // Finder mounts shares in /Volumes; other folders are known after the first
+    // use. A missing file elsewhere is just missing.
     if (path.string().starts_with("/Volumes/")) return ENOTCONN;
+    {
+        std::scoped_lock lock(gSeenMutex);
+        for (const auto& folder : gSeenShares)
+            if (Below(folder, path)) return ENOTCONN;
+    }
 #ifdef RM_DEV_TOOLS
     if (const char* test = getenv("RENDERMESH_TEST_SHARES"))
         for (const auto& folder : Split(test, ';'))
@@ -370,11 +390,32 @@ bool ReadFileStamp(const fs::path& path, FileStamp& stamp, SystemError& error) {
 
 bool MakeFolder(const fs::path& path, SystemError& error) {
     error = kNoSystemError;
-    if (mkdir(path.c_str(), 0755) == 0) return true;
+    if (mkdir(path.c_str(), 0755) == 0) {
+        RemoveCompanionFile(path);
+        return true;
+    }
     struct stat info{};
     if (errno == EEXIST && stat(path.c_str(), &info) == 0) return S_ISDIR(info.st_mode);
     error = LastNetworkError(path);
     return false;
+}
+
+void RemoveCompanionFile(const fs::path& path) {
+    if (!IsOnFileServer(path)) return;
+    const int saved = errno;
+    ::unlink((path.parent_path() / ("._" + path.filename().string())).c_str());
+    errno = saved;
+}
+
+void RemoveCompanionFiles(const fs::path& folder) {
+    if (!IsOnFileServer(folder)) return;
+    std::error_code error;
+    std::vector<fs::path> companions;
+    for (const auto& entry : fs::recursive_directory_iterator(folder, error))
+        if (entry.path().filename().string().starts_with("._"))
+            companions.push_back(entry.path());
+    for (const auto& path : companions) ::unlink(path.c_str());
+    RemoveCompanionFile(folder);
 }
 
 bool RemoveEmptyFolder(const fs::path& path) {

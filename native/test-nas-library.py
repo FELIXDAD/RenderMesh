@@ -1,7 +1,7 @@
 """End-to-end test of the company NAS mode with a real NAS and real Blender.
 
 Usage: python test-nas-library.py <RenderMesh-dev.exe> <blender.exe> <nas folder> <local folder>
-                                  [main|changed|outage|queue|retry|local|stop|versions|foreign] [<other blender.exe>]
+                                  [main|changed|outage|queue|retry|local|stop|versions|foreign|remount] [<other blender.exe>]
 
 <nas folder> needs a mapped drive letter, for example Z:\\_RenderMesh_test. The
 test writes only to a new subfolder of it and to a new subfolder of <local
@@ -16,6 +16,9 @@ Blender writes its temporary files there and not to the Windows TEMP folder.
 "versions" needs a second Blender version for the second node.
 "foreign" (Mac only) renders a project of a Windows computer, whose files have drive
 letters, \\\\server\\share paths and backslashes; also when Windows submitted it.
+"remount" (Mac only) ends the connection to the share in the middle of a job and
+mounts it in another folder. It needs RENDERMESH_TEST_MOUNT, for example
+"//user:password@server/share", and a share that nobody else uses at that time.
 
 On a Mac, <nas folder> is a folder of a mounted share below /Volumes. A development
 build can also use a folder of a local disk; set RENDERMESH_TEST_SHARES to
@@ -357,6 +360,9 @@ def part_main(farm):
     log('rendered by: ' + ', '.join(nodes))
     check('NAS-WORKER' in nodes, 'the second node rendered frames', nodes)
     images = tree(job['output_directory'])
+    check(not [name for folder in (farm.library, job['output_directory']) for name in tree(folder)
+               if '/._' in '/' + name and '/work/' not in name],
+          'macOS left no "._" files', [tree(farm.library), images])
     log('output folder: ' + json.dumps(images))
     check(sum(name.endswith('.png') and '/' not in name for name in images) == 6 and
           not any('.rendermesh-' in name for name in images), 'the output folder is complete', images)
@@ -765,6 +771,49 @@ scene.render.filepath = {'Z:' + chr(92) + below + chr(92) + 'render' + chr(92) +
         check_picture(frame['output'])
 
 
+def part_remount(farm):
+    """The share goes away and comes back as another folder, as after a restart."""
+    address, mounted = os.environ['RENDERMESH_TEST_MOUNT'], farm.nas
+    while not os.path.ismount(mounted):
+        mounted = os.path.dirname(mounted)
+    moved = mounted + '-1'
+    os.makedirs(moved, exist_ok=True)
+    key = farm.submit('remount')['id']
+    farm.test(key, 12)
+    farm.origin.run('start', key)
+    wait_until(lambda: farm.job(key)['frames_completed'] >= 2, 'the job renders')
+    subprocess.run(['umount', '-f', mounted], check=True, capture_output=True, timeout=30)
+    log('the share is not mounted any more')
+    nodes = (farm.origin, farm.worker)
+    states = lambda: [node.run('storage')['library'] for node in nodes]
+    wait_until(lambda: all(row['state'] == 'offline' for row in states()),
+               'both computers report that the NAS is away', 60)
+    log('message: ' + states()[0]['message'])
+    wait_until(lambda: 'NAS' in farm.job(key)['waiting'], 'the job tells why it waits', 60)
+    job = farm.job(key)
+    check(job['stage'] == 'rendering' and job['frames_failed'] == 0,
+          'no frame counts as failed', job)
+    subprocess.run(['mount_smbfs', '-N', '-o', 'nobrowse', address, moved], check=True,
+                   capture_output=True, timeout=30)
+    log('the share is mounted in another folder')
+    try:
+        wait_until(lambda: all(row['state'] == 'online' and row['path'].startswith(moved)
+                               for row in states()), 'both computers follow the share', 60)
+        job = farm.wait(key, {'completed', 'failed'})
+        check(job['stage'] == 'completed', 'the job completes by itself', job)
+        for frame in job['frames']:
+            check(frame['output'].startswith(moved), 'the image is in the new folder', frame)
+            check_picture(frame['output'])
+        farm.no_local_copies()
+    finally:
+        farm.close()
+        shutil.rmtree(farm.nas.replace(mounted, moved, 1), ignore_errors=True)
+        subprocess.run(['umount', moved], capture_output=True, timeout=30)
+        os.rmdir(moved)
+        subprocess.run(['mount_smbfs', '-N', '-o', 'nobrowse', address, mounted], check=True,
+                       capture_output=True, timeout=30)
+
+
 def part_outage(farm):
     key = farm.submit('outage')['id']
     farm.test(key, 12)
@@ -838,7 +887,7 @@ def main():
         else:
             {'main': part_main, 'changed': part_changed, 'outage': part_outage,
              'retry': part_retry, 'local': part_local, 'stop': part_stop, 'versions': part_versions,
-             'foreign': part_foreign}[part](farm)
+             'foreign': part_foreign, 'remount': part_remount}[part](farm)
         print(f'NAS_LIBRARY_OK {part}', flush=True)
         done = True
     except BaseException:

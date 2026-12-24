@@ -138,6 +138,7 @@ extern const SystemError kErrorNotFound;
 extern const SystemError kErrorInvalidData;
 extern const SystemError kErrorFileTooLarge;
 extern const SystemError kErrorReadFault;
+extern const SystemError kErrorNotConnected;
 bool IsMissingError(SystemError code);
 bool IsAccessDeniedError(SystemError code);
 bool IsOtherVolumeError(SystemError code);
@@ -209,6 +210,12 @@ struct FileStamp {
 bool ReadFileStamp(const fs::path& path, FileStamp& stamp, SystemError& error);
 // Creates one folder level. True when the folder exists afterwards.
 bool MakeFolder(const fs::path& path, SystemError& error);
+// macOS keeps extended attributes in a second file "._name" when the server
+// cannot store them. Removes that file, so that image sequences and the library
+// contain only what RenderMesh wrote. Does nothing for local files and Windows.
+void RemoveCompanionFile(const fs::path& path);
+// The same for all files in a folder that RenderMesh created.
+void RemoveCompanionFiles(const fs::path& folder);
 // Fails for a folder with content. True when it did not exist.
 bool RemoveEmptyFolder(const fs::path& path);
 // Deletes a folder without following links or junctions.

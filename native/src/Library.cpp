@@ -68,7 +68,9 @@ bool ReadSmallFile(const fs::path& path, std::string& contents, SystemError& err
 SystemError ReadMarker(const fs::path& root, std::string& id) {
     std::string text;
     SystemError error = kNoSystemError;
-    if (!ReadSmallFile(root / kMarkerName, text, error)) return error;
+    if (!ReadSmallFile(root / kMarkerName, text, error))
+        // macOS: the library is not missing, its share is not mounted.
+        return IsMissingError(error) && !ToNetworkPath(root) ? kErrorNotConnected : error;
     const json marker = json::parse(text, nullptr, false);
     if (!marker.is_object()) return kErrorInvalidData;
     try {
@@ -164,7 +166,9 @@ std::string MakeLibraryReference(const SharedLibrary& library, const fs::path& p
     if (path.empty()) return {};
     auto network = ToNetworkPath(path);
     // The share can be away. Its files keep their references.
-    if (!network && PathIsInside(library.shareRoot, Normal(path))) network = Normal(path);
+    if (!network && (PathIsInside(library.root, Normal(path)) ||
+                     PathIsInside(library.shareRoot, Normal(path))))
+        network = Normal(path);
     if (!network) return "path://" + WideToUtf8(Normal(path).generic_wstring());
     auto below = [&](const std::string& prefix, const fs::path& root) -> std::string {
         const std::string relative = WideToUtf8(
@@ -570,7 +574,10 @@ AssetVerdict VerifyLibraryAssets(const SharedLibrary& library,
 
 void RemoveStrayLibraryFolders(const SharedLibrary& library, const fs::path& below) {
     std::string id;
-    if (!IsMissingError(ReadMarker(library.root, id)) || !PathIsInside(library.root, below)) return;
+    const SystemError code = ReadMarker(library.root, id);
+    // Without the share, macOS shows the local folder that it was mounted on.
+    const bool local = !kOpensServerPaths && code == kErrorNotConnected;
+    if ((!IsMissingError(code) && !local) || !PathIsInside(library.root, below)) return;
     for (fs::path folder = below; ; folder = folder.parent_path()) {
         // Fails for a folder with content and ends the cleanup there.
         if (!RemoveEmptyFolder(folder)) return;

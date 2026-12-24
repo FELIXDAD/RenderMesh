@@ -9939,6 +9939,7 @@ bool StoreLibraryProject(RenderJob& job, const PreflightReport& report, const Co
         }
     }
     if (!copier.Run(work, error)) return false;
+    RemoveCompanionFiles(work);
 
     manifest.libraryId = library.id;
     manifest.jobId = job.id;

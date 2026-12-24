@@ -14,6 +14,7 @@ const SystemError kErrorNotFound = ERROR_PATH_NOT_FOUND;
 const SystemError kErrorInvalidData = ERROR_INVALID_DATA;
 const SystemError kErrorFileTooLarge = ERROR_FILE_TOO_LARGE;
 const SystemError kErrorReadFault = ERROR_READ_FAULT;
+const SystemError kErrorNotConnected = ERROR_BAD_NETPATH;
 
 bool IsMissingError(SystemError code) {
     return code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
@@ -264,6 +265,9 @@ bool MakeFolder(const fs::path& path, DWORD& error) {
     error = ERROR_SUCCESS;
     return true;
 }
+
+void RemoveCompanionFile(const fs::path&) {}
+void RemoveCompanionFiles(const fs::path&) {}
 
 bool RemoveEmptyFolder(const fs::path& path) {
     return RemoveDirectoryW(path.c_str()) || IsMissingError(GetLastError());

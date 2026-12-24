@@ -372,6 +372,8 @@ bool MovePath(const fs::path& source, const fs::path& destination, MoveMode mode
         status = rename(source.c_str(), destination.c_str());
     }
     if (status != 0) return false;
+    RemoveCompanionFile(source);
+    RemoveCompanionFile(destination);
     if (mode == MoveMode::ReplaceDurable || mode == MoveMode::NewDurable)
         SyncParentDirectory(destination);
     return true;

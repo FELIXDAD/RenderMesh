@@ -1168,6 +1168,8 @@ def file_state(root):
         return result
     for current, _, names in os.walk(root):
         for name in names:
+            if name.startswith('._'):
+                continue  # extended attributes that macOS keeps next to a file
             path = os.path.join(current, name)
             try:
                 stat = os.stat(path)
