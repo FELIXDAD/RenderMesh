@@ -478,7 +478,14 @@ storage move <folder>
 | `local` | 切换到本地模式。NAS 上的任务和成片保留 |
 | `output [<folder>]` | 新任务的默认输出位置，必须在 NAS 上。不写文件夹则恢复为共享库的 `outputs` |
 | `check [<folder>]` | 立即检查共享库的连接、读写权限和剩余空间，并列出用过它的电脑。写了文件夹就检查那个文件夹，不改设置 |
-| `move <folder>` | 把本机的工程存储移到一个空文件夹。移动期间节点会停止。NAS 模式下里面只有日志和很小的控制文件 |
+| `move <folder>` | 选择本机文件放在哪里，例如从 C 盘换到其他盘。要用本机硬盘上的空文件夹 |
+
+`move` 移动的内容取决于模式：
+
+- **NAS 模式**：Blender 渲染时的临时文件、帧日志和控制文件。工程和成片在 NAS 上，不会复制到本机。
+- **本地模式**：还包括工程副本和缓存。
+
+本机正在渲染时也可以执行。NAS 任务等当前帧渲完，本地模式的任务等当前任务包渲完，然后节点短暂停止、移动文件、自动继续。期间本机不接新任务，已有任务不受影响。`storage` 输出里的 `Local` 是现在的位置，JSON 里是 `project_storage`。设置和任务记录仍在数据目录里。
 
 ```powershell
 .\RenderMesh.exe storage | Out-Host
@@ -543,7 +550,7 @@ update install
 | `peers` | `peers`；`connect` 返回 `message` |
 | `settings` | `settings`：`name`、`share`、`idle_after_seconds`、`matching_id_set`、`pairing_pending`、`blender_path`、`active_profile`、`auto_start`、`silent_auto_start`、`project_storage`、`storage_mode`、`http_port`、`discovery_port`；加 `--show-matching-id` 时有 `matching_id` |
 | `profiles` | `profiles`：`id`、`name`、`software`、`path`、`active`；`add` 等操作另有 `id` |
-| `storage` | `storage_mode`（`nas` 或 `local`）、`company_library`（公司配置文件里的路径，没有时为空）、`company_library_error`（新电脑没有连上的原因）、`library`：`path`、`id`、`state`、`message`、`free_bytes`、`default_output` |
+| `storage` | `storage_mode`（`nas` 或 `local`）、`project_storage`（本机文件的位置）、`company_library`（公司配置文件里的路径，没有时为空）、`company_library_error`（新电脑没有连上的原因）、`library`：`path`、`id`、`state`、`message`、`free_bytes`、`default_output` |
 | `storage check` | `path`、`library_id`、`free_bytes`、`computers`：`node_id`、`name`、`version`、`seen_at` |
 | `storage move` | `project_storage`、`message` |
 | `contributions` | `contributions`：`package_id`、`job_id`、`job_name`、`origin`、`frames`、`completed_frames`、`state`、`error`、`started_at`、`ended_at` |

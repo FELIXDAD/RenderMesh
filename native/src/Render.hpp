@@ -29,6 +29,9 @@ struct RenderPackageRequest {
     std::string requiredVersion;
     std::string requiredEngine;
     std::vector<std::string> knownMissing;
+    // Temporary files of the application, for example the tile buffers of
+    // large Cycles images. Removed after the package; empty: below outputDir.
+    fs::path temporaryDir;
     // Remote work stops after the current frame when the user returns.
     bool stopAfterCurrentOnActivity = false;
     // Application exit: terminate immediately.

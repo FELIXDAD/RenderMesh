@@ -67,7 +67,7 @@ $job = (.\RenderMesh.exe submit "D:\Projects\shot.blend" --name shot010 --wait -
 
 ## 数据和网络
 
-配置、日志和任务记录默认保存在 `%LOCALAPPDATA%\RenderMesh`。工程副本及缓存的位置可以在设置页的“工程存储”中更改。原始工程与最终输出使用各自的文件路径。
+配置、日志和任务记录默认保存在 `%LOCALAPPDATA%\RenderMesh`。工程副本、缓存和 Blender 临时文件的位置可以在设置页更改（本地模式是“工程存储”，NAS 模式是“本机文件”）。原始工程与最终输出使用各自的文件路径。
 
 RenderMesh 使用明文 HTTP 传输数据。六位匹配 ID 用于局域网配对，不是企业身份认证。只在可信 LAN/VLAN 内使用，不要把服务端口映射到互联网。运行时没有安装 Windows 服务；开机自启由用户在设置页选择。详见 [安全说明](docs/SECURITY.md)。
 

@@ -197,6 +197,9 @@ enum ControlId {
     ID_TRAY_TOGGLE_SHARE,
     ID_TRAY_EXIT,
     ID_CONFIG_START_AFTER_TEST,
+    ID_LOCAL_STORAGE_PATH,
+    ID_CHANGE_LOCAL_STORAGE,
+    ID_LOCAL_STORAGE_HINT,
 };
 
 std::unique_ptr<NodeApp> gApp;
@@ -223,6 +226,8 @@ std::thread gJobOperation;
 std::atomic<bool> gJobOperationRunning = false;
 std::atomic<bool> gJobOperationCancel = false;
 std::atomic<int> gStorageMigrationPercent = 0;
+// The move of the files waits for the frame that this computer renders.
+std::atomic<bool> gStorageMigrationWaiting = false;
 std::atomic<bool> gUploadCancelRunning = false;
 std::atomic<bool> gUiShuttingDown = false;
 std::mutex gJobOperationResultMutex;
@@ -2585,6 +2590,17 @@ void WriteStorageMoveState(const char* state, int percent, const std::wstring& m
 // Moves the project storage while the node is stopped, then starts it again.
 bool MoveProjectStorage(const fs::path& destination, std::wstring& message) {
     int written = -1;
+    // A computer that renders for hours would never be free by itself.
+    gStorageMigrationWaiting = gApp->AssignedCount() > 0;
+    if (gStorageMigrationWaiting.load())
+        WriteStorageMoveState("running", 0, L"等本机渲染完手上的帧");
+    const bool held = gApp->HoldWork(&gJobOperationCancel);
+    gStorageMigrationWaiting = false;
+    if (!held) {
+        message = L"已取消，位置保持不变";
+        WriteStorageMoveState("failed", 0, message);
+        return false;
+    }
     gApp->Stop();
     bool ok = gApp->MigrateProjectStorage(
         destination,
@@ -2595,6 +2611,7 @@ bool MoveProjectStorage(const fs::path& destination, std::wstring& message) {
             WriteStorageMoveState("running", written, {});
         },
         &gJobOperationCancel, message);
+    gApp->ReleaseWork();
     std::wstring startError;
     if (!gApp->Start(startError)) {
         ok = false;
@@ -2605,30 +2622,42 @@ bool MoveProjectStorage(const fs::path& destination, std::wstring& message) {
     return ok;
 }
 
-std::wstring StorageMoveProblem() {
+std::wstring StorageMoveProblem(const fs::path& destination) {
     if (!gApp || gJobOperationRunning.load() || gPreflightRunning.load())
         return L"请等待当前工程读取、上传或文件操作完成后再更改位置。";
-    if (gApp->AssignedCount() > 0)
-        return L"本机正在渲染。请等待当前帧完成或停止对应任务后再迁移工程存储。";
-    return {};
+    std::wstring problem;
+    if (!destination.empty()) gApp->CheckStorageDestination(destination, problem);
+    return problem;
 }
 
 void StartProjectStorageMigration(fs::path destination = {}) {
     const bool requested = !destination.empty();
-    if (const std::wstring problem = StorageMoveProblem(); !problem.empty()) {
+    std::wstring problem = StorageMoveProblem(destination);
+    if (problem.empty() && !requested) {
+        destination = ChooseFolder(gApp->GetConfig().UsesLibrary()
+            ? L"选择本机硬盘上的位置，存放临时文件和日志"
+            : L"选择存放本机工程和缓存的位置");
+        if (destination.empty()) return;
+        // A disk or a folder with other files gets a folder of its own.
+        std::error_code ignored;
+        if (!fs::equivalent(destination, gApp->ProjectStorageDir(), ignored) &&
+            (destination == destination.root_path() || !fs::is_empty(destination, ignored)))
+            destination /= L"RenderMesh-local";
+        problem = StorageMoveProblem(destination);
+    }
+    if (!problem.empty()) {
         if (requested) WriteStorageMoveState("failed", 0, problem);
-        ShowInternalNotice(L"暂时无法更改工程存储", problem);
+        ShowInternalNotice(L"无法更改存储位置", problem);
         return;
     }
-    if (!requested) destination = ChooseFolder(L"选择新的 RenderMesh 工程存储目录");
-    if (destination.empty()) return;
     StopPreviewGeneration();
     if (gJobOperation.joinable()) gJobOperation.join();
     gStorageMigrationPercent = 0;
+    gStorageMigrationWaiting = gApp->AssignedCount() > 0;
     gJobOperationCancel = false;
     gJobOperationRunning = true;
     ShowWorkflowProgress(WorkflowProgressStage::MigratingStorage);
-    SetStatusText(L"正在后台复制并校验工程存储；节点服务会短暂停止。");
+    SetStatusText(L"正在更改存储位置；节点服务会短暂停止。");
     gJobOperation = std::thread([destination = std::move(destination)] {
         auto* result = new JobOperationResult;
         result->kind = JobOperationKind::StorageMigration;
@@ -3401,6 +3430,9 @@ void RefreshStorageSettings(const Config& config) {
         SetText(ID_PROJECT_STORAGE_PATH, config.projectStoragePath.wstring());
         SetText(ID_OUTPUT_LOCATION, L"按每个工程自己的输出设置");
         EnableWindow(Item(ID_CHANGE_OUTPUT_LOCATION), FALSE);
+        SetText(ID_LOCAL_STORAGE_PATH, L"与工程存储相同");
+        EnableWindow(Item(ID_CHANGE_LOCAL_STORAGE), FALSE);
+        SetText(ID_LOCAL_STORAGE_HINT, L"");
         return;
     }
     const LibraryStatus status = gApp->LibraryState();
@@ -3413,6 +3445,10 @@ void RefreshStorageSettings(const Config& config) {
                  ? LibraryAt(config.sharedLibraryPath, config.sharedLibraryId).OutputsDir()
                  : config.defaultOutputPath).wstring());
     EnableWindow(Item(ID_CHANGE_OUTPUT_LOCATION), TRUE);
+    SetText(ID_LOCAL_STORAGE_PATH, config.projectStoragePath.wstring());
+    EnableWindow(Item(ID_CHANGE_LOCAL_STORAGE), TRUE);
+    SetText(ID_LOCAL_STORAGE_HINT,
+            L"只放渲染时的临时文件和日志。工程和成片都在 NAS 上，不会复制到本机。");
 }
 
 void LoadConfigIntoUi();
@@ -3431,8 +3467,7 @@ void ShowStorageMenu() {
     AppendMenuW(menu, MF_STRING, 1,
                 nas ? L"更换 NAS 共享库…" : L"切换到公司 NAS 模式…");
     if (nas) AppendMenuW(menu, MF_STRING, 2, L"切换到本地模式");
-    AppendMenuW(menu, MF_STRING, 3, nas ? L"更改本机日志和控制文件的位置…"
-                                        : L"更改本地工程存储位置…");
+    else AppendMenuW(menu, MF_STRING, 3, L"更改本地工程存储位置…");
     RECT rect{};
     GetWindowRect(button, &rect);
     const UINT command = TrackAndCloseContextMenu(gWindow, menu, rect.left, rect.bottom + 4);
@@ -5834,6 +5869,14 @@ void BuildUi() {
     PageControl(3, AddControl(
         L"BUTTON", L"更改位置…", BS_OWNERDRAW,
         955, 556, 140, 36, ID_CHANGE_OUTPUT_LOCATION));
+    PageControl(3, Label(L"本机文件", 270, 608, 155, 24));
+    PageControl(3, AddControl(
+        L"EDIT", L"", ES_AUTOHSCROLL | ES_READONLY,
+        445, 600, 500, 36, ID_LOCAL_STORAGE_PATH));
+    PageControl(3, AddControl(
+        L"BUTTON", L"更改位置…", BS_OWNERDRAW,
+        955, 600, 140, 36, ID_CHANGE_LOCAL_STORAGE));
+    PageControl(3, Label(L"", 445, 644, 650, 24, ID_LOCAL_STORAGE_HINT));
 
     // 所有页面共享的单一状态栏。任务预检、连接与设置反馈都在这里显示。
     Label(L"就绪", 250, 748, 890, 34, ID_PREFLIGHT, gFont,
@@ -6522,6 +6565,12 @@ void RefreshWorkflowCancellation(HWND window) {
     InvalidateRect(window, nullptr, FALSE);
 }
 
+const wchar_t* StorageMoveDetail() {
+    return gStorageMigrationWaiting.load()
+        ? L"等本机渲染完手上的帧再开始，期间不接新任务"
+        : L"复制并校验本机上的文件";
+}
+
 void SetWorkflowProgressStage(WorkflowProgressStage stage) {
     gWorkflowProgressStage = stage;
     switch (stage) {
@@ -6564,8 +6613,8 @@ void SetWorkflowProgressStage(WorkflowProgressStage stage) {
             gWorkflowProgressPercent = 86;
             break;
         case WorkflowProgressStage::MigratingStorage:
-            gWorkflowProgressTitle = L"正在迁移工程存储";
-            gWorkflowProgressDetail = L"复制并校验任务工程、缓存与中间文件";
+            gWorkflowProgressTitle = L"正在更改存储位置";
+            gWorkflowProgressDetail = StorageMoveDetail();
             gWorkflowProgressPercent = gStorageMigrationPercent.load();
             break;
         case WorkflowProgressStage::ConnectingLibrary:
@@ -6739,6 +6788,10 @@ LRESULT CALLBACK WorkflowProgressProc(HWND window, UINT message,
         case WM_TIMER:
             if (wParam == TIMER_WORKFLOW_PROGRESS) {
                 RefreshWorkflowCancellation(window);
+                if (gWorkflowProgressStage == WorkflowProgressStage::MigratingStorage &&
+                    !gWorkflowProgressCancelRequested &&
+                    gWorkflowProgressDetail != StorageMoveDetail())
+                    SetWorkflowProgressStage(gWorkflowProgressStage);
                 if (gWorkflowProgressStage == WorkflowProgressStage::MigratingStorage ||
                     gWorkflowProgressStage == WorkflowProgressStage::CreatingTask) {
                     const int percent =
@@ -6998,7 +7051,7 @@ void ShowStorageSetup() {
         InternalDialogMode::StorageSetup, L"工程放在哪里？", L"",
         L"公司 NAS 模式（多人协作推荐）\n"
         L"工程和成片都放在 NAS 上，每台电脑直接从 NAS 打开渲染。\n"
-        L"不占用本机硬盘。公司里的每台电脑要选择同一个文件夹。\n\n"
+        L"本机只放临时文件和日志。公司里的每台电脑要选择同一个文件夹。\n\n"
         L"本地模式（没有 NAS 时使用）\n"
         L"工程复制到每台参与渲染的电脑，成片写回提交工程的电脑。\n\n"
         L"以后可以在“设置 → 工程存储”里更改。");
@@ -8028,7 +8081,11 @@ void WriteUiMetricsReport() {
          ES_READONLY) == ES_READONLY &&
         Text(Item(ID_PROJECT_STORAGE_PATH)) ==
             gApp->GetConfig().projectStoragePath.wstring() &&
-        Text(Item(ID_CHANGE_PROJECT_STORAGE)) == L"更改位置…";
+        Text(Item(ID_CHANGE_PROJECT_STORAGE)) == L"更改位置…" &&
+        pageContains(3, Item(ID_LOCAL_STORAGE_PATH)) &&
+        pageContains(3, Item(ID_CHANGE_LOCAL_STORAGE)) &&
+        Text(Item(ID_LOCAL_STORAGE_PATH)) == L"与工程存储相同" &&
+        !IsWindowEnabled(Item(ID_CHANGE_LOCAL_STORAGE));
     const fs::path resolvedBlenderPath = LocalRendererPath(startupConfig);
     const bool manualBlenderPathSettingsAvailable =
         pageContains(3, Item(ID_BLENDER_PATH)) &&
@@ -10138,6 +10195,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     if (gSettingsDirty && !SaveSettings()) break;
                     ChooseOutputLocation();
                     break;
+                case ID_CHANGE_LOCAL_STORAGE:
+                    if (gSettingsDirty && !SaveSettings()) break;
+                    StartProjectStorageMigration();
+                    break;
                 case ID_CONNECT_MANUAL:
                     ConnectManualPeer();
                     break;
@@ -10389,7 +10450,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     RefreshLists();
                     SetStatusText(result->message);
                     ShowInternalNotice(
-                        result->ok ? L"工程存储迁移完成" : L"工程存储迁移失败",
+                        result->ok ? L"存储位置已更改" : L"存储位置没有更改",
                         result->message);
                     return 0;
                 } else if (result->kind == JobOperationKind::LibrarySetup) {
@@ -10671,6 +10732,7 @@ bool gServeConsoleAttached = false;
 
 BOOL WINAPI StopServeOnConsoleSignal(DWORD) {
     gServeStopRequested = true;
+    gJobOperationCancel = true;
     return TRUE;
 }
 
@@ -11289,7 +11351,7 @@ NodeApp::HostHooks MakeHostHooks() {
     };
     hooks.moveStorage = [](const fs::path& folder, std::wstring& error) {
         std::scoped_lock lock(gServeStorageMoveMutex);
-        error = StorageMoveProblem();
+        error = StorageMoveProblem(folder);
         if (error.empty() && gServeStorageMove) error = L"工程存储正在移动";
         if (!error.empty()) return false;
         WriteStorageMoveState("running", 0, {});

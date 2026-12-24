@@ -80,6 +80,26 @@ std::wstring CheckPaths() {
     return {};
 }
 
+// A renderer writes its temporary files to the folder of this computer that the
+// user selected, and nothing stays there.
+std::wstring CheckTemporaryFolder(const fs::path& root) {
+    const fs::path folder = root / L"temp of renderer" / L"package";
+    const fs::path log = root / L"temporary-folder.log";
+    wchar_t system[MAX_PATH]{};
+    GetSystemDirectoryW(system, MAX_PATH);
+    const ProcessResult process = RunProcess(
+        fs::path(system) / L"cmd.exe",
+        {L"/d", L"/c", L"set", L"T"}, log, nullptr, std::chrono::seconds(20),
+        [&] { WriteFileText(folder / L"tile.exr", "tile"); }, folder);
+    const std::string text = ReadFileText(log);
+    const std::string expected = WideToUtf8(folder.wstring());
+    if (!process.started || text.find("TEMP=" + expected) == std::string::npos ||
+        text.find("TMP=" + expected) == std::string::npos)
+        return L"渲染程序的临时文件夹没有改到本机文件的位置：" + Utf8ToWide(text);
+    if (fs::exists(folder)) return L"渲染程序的临时文件没有清理";
+    return {};
+}
+
 class TestFarm {
 public:
     explicit TestFarm(const fs::path& root)
@@ -94,6 +114,7 @@ public:
         if (error.empty()) error = RejectBadResults();
         if (error.empty()) error = NeverBlockOtherJobs();
         if (error.empty()) error = RetryFailedFrames();
+        if (error.empty()) error = MoveLocalFiles();
         if (error.empty()) error = StopOnChangedAsset();
         if (error.empty()) error = PauseWhileAway();
         if (error.empty()) error = DeleteOnlyOwnFiles();
@@ -348,6 +369,41 @@ private:
 
     // Failed frames get three new tries on other computers, frames behind them
     // in the package do not fail, and all of it needs nobody who watches.
+    // The files of this computer move to another folder in the middle of a job.
+    std::wstring MoveLocalFiles() {
+        std::wstring error, message;
+        const fs::path before = origin_->ProjectStorageDir();
+        const fs::path after = root_ / L"origin local files";
+        if (origin_->CheckStorageDestination(L"\\\\nas\\media\\local", error))
+            return L"本机文件可以放到 NAS 上";
+        if (!origin_->CheckStorageDestination(after, error)) return error;
+        const std::string id = Submit("move local files", error);
+        if (id.empty() || !WaitStage(id, JobStage::ReadyToConfigure, 15) ||
+            !origin_->ConfigureAndStartTest(id, 1, 12, 1, 3, L"1", error, {}, true) ||
+            !WaitUntil([&] { return origin_->AssignedCount() > 0; }, 30))
+            return L"本机没有开始渲染：" + error + Describe(id);
+        std::atomic<bool> cancel = true;
+        if (origin_->HoldWork(&cancel)) return L"等待本机渲染时不能取消";
+        cancel = false;
+        if (!origin_->HoldWork(&cancel) || origin_->AssignedCount() != 1)
+            return L"没有等到本机渲染完手上的帧";
+        origin_->Stop();
+        const bool moved = origin_->MigrateProjectStorage(after, {}, &cancel, message);
+        origin_->ReleaseWork();
+        if (!origin_->Start(error) || !moved)
+            return L"本机文件没有移到新位置：" + message + error;
+        if (origin_->ProjectStorageDir() != after || fs::exists(before / L"jobs") ||
+            !fs::is_directory(after / L"jobs"))
+            return L"本机文件的位置没有切换：" + message;
+        if (!WaitStage(id, JobStage::Completed, 90))
+            return L"移动本机文件后任务没有完成：" + Describe(id);
+        for (const auto& frame : origin_->FindJob(id)->frames)
+            if (frame.autoRetries != 0) return L"移动本机文件让帧失败了：" + Describe(id);
+        if (!WaitUntil([&] { return origin_->LibraryState().Online() && WorkerIsReady(); }, 30))
+            return L"移动本机文件后电脑没有重新连接";
+        return {};
+    }
+
     std::wstring RetryFailedFrames() {
         std::wstring error;
         const std::string id = Submit("retries", error);
@@ -456,7 +512,7 @@ private:
         if (!noticed || !refused) return L"NAS 断开没有被发现";
         if (failed || completed == paused->frames.size())
             return L"NAS 断开时任务没有暂停：" + Describe(id);
-        for (const wchar_t* node : {L"origin", L"worker"})
+        for (const wchar_t* node : {L"origin", L"worker", L"origin local files"})
             if (const auto leftovers = LocalLeftovers(root_ / node); !leftovers.empty())
                 return L"NAS 断开后写到了本机：" + leftovers.front().wstring();
         if (!WaitStage(id, JobStage::Completed, 60))
@@ -522,6 +578,7 @@ std::wstring CheckCompanyDefaults() {
 bool RunLibrarySelfTest(const fs::path& root, std::wstring& report) {
     std::wstring error = CheckPaths();
     if (error.empty()) error = CheckCompanyDefaults();
+    if (error.empty()) error = CheckTemporaryFolder(root);
     if (error.empty()) {
         AllowLocalLibraryForSelfTest(true);
         error = TestFarm(root).Run();

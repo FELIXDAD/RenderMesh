@@ -154,6 +154,36 @@ private:
     bool assigned_ = false;
 };
 
+// The environment of this process with another folder for temporary files.
+// Windows wants the names in alphabetical order.
+std::vector<wchar_t> EnvironmentWithTemporaryFolder(const fs::path& folder) {
+    std::vector<std::wstring> entries;
+    if (wchar_t* block = GetEnvironmentStringsW()) {
+        for (const wchar_t* entry = block; *entry; entry += wcslen(entry) + 1)
+            entries.emplace_back(entry);
+        FreeEnvironmentStringsW(block);
+    }
+    // The hidden entries of the current folders start with '='.
+    auto name = [](const std::wstring& entry) { return entry.substr(0, entry.find(L'=', 1)); };
+    for (const std::wstring variable : {L"TEMP", L"TMP"}) {
+        auto place = std::find_if(entries.begin(), entries.end(), [&](const std::wstring& entry) {
+            const std::wstring other = name(entry);
+            return CompareStringOrdinal(other.c_str(), -1, variable.c_str(), -1, TRUE) >=
+                CSTR_EQUAL;
+        });
+        const std::wstring value = variable + L"=" + fs::absolute(folder).wstring();
+        if (place != entries.end() && _wcsicmp(name(*place).c_str(), variable.c_str()) == 0)
+            *place = value;
+        else
+            entries.insert(place, value);
+    }
+    std::vector<wchar_t> result;
+    for (const auto& entry : entries)
+        result.insert(result.end(), entry.c_str(), entry.c_str() + entry.size() + 1);
+    result.push_back(L'\0');
+    return result;
+}
+
 }  // namespace
 
 ProcessResult RunProcess(
@@ -162,7 +192,8 @@ ProcessResult RunProcess(
     const fs::path& logPath,
     std::atomic<bool>* stopRequested,
     std::chrono::milliseconds timeout,
-    const std::function<void()>& progress) {
+    const std::function<void()>& progress,
+    const fs::path& temporaryFolder) {
     ProcessResult result;
     fs::create_directories(logPath.parent_path());
     SECURITY_ATTRIBUTES logSecurity{};
@@ -192,13 +223,26 @@ ProcessResult RunProcess(
     startup.hStdOutput = log;
     startup.hStdError = log;
     PROCESS_INFORMATION process{};
-    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    std::error_code temporaryError;
+    std::vector<wchar_t> environment;
+    if (!temporaryFolder.empty()) {
+        fs::create_directories(temporaryFolder, temporaryError);
+        if (temporaryError)
+            LogWarning("temporary folder is not available; Windows TEMP is used; folder=" +
+                       WideToUtf8(temporaryFolder.wstring()));
+        else
+            environment = EnvironmentWithTemporaryFolder(temporaryFolder);
+    }
     BOOL created = CreateProcessW(
-        executable.c_str(), buffer.data(), nullptr, nullptr, TRUE, flags, nullptr,
+        executable.c_str(), buffer.data(), nullptr, nullptr, TRUE, flags,
+        environment.empty() ? nullptr : environment.data(),
         logPath.parent_path().c_str(), &startup, &process);
+    const DWORD createError = GetLastError();
     CloseHandle(log);
     if (!created) {
-        result.error = L"无法启动进程：" + LastErrorMessage();
+        if (!environment.empty()) fs::remove_all(temporaryFolder, temporaryError);
+        result.error = L"无法启动进程：" + LastErrorMessage(createError);
         return result;
     }
     result.started = true;
@@ -259,6 +303,8 @@ ProcessResult RunProcess(
     GetExitCodeProcess(process.hProcess, &result.exitCode);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
+    // A stopped Blender leaves its tile buffers behind, hundreds of megabytes.
+    if (!environment.empty()) fs::remove_all(temporaryFolder, temporaryError);
     return result;
 }
 

@@ -61,6 +61,12 @@ std::wstring BlenderReadinessKey(const fs::path& blender) {
     return key;
 }
 
+// Blender keeps its temporary files, which can be large, on the disk that the
+// user selected for RenderMesh. RunProcess removes the folder.
+fs::path TemporaryFolderIn(const fs::path& work) {
+    return work / (L"temp-" + Utf8ToWide(NewRandomHex(4)));
+}
+
 bool EnsureBlenderReady(
     const fs::path& blender,
     const fs::path& workDirectory,
@@ -97,7 +103,7 @@ bool EnsureBlenderReady(
     fs::remove(readyMarker.wstring() + L".tmp", removeError);
     ProcessResult process = RunProcess(
         blender, BlenderBootstrapArguments(script, readyMarker), log, stopRequested,
-        std::chrono::seconds(15));
+        std::chrono::seconds(15), {}, TemporaryFolderIn(tools));
     if (!process.started || process.exitCode != 0) {
         if (process.timedOut) {
             error = L"Blender 首次无界面初始化超过 15 秒，进程已终止。日志：" + log.wstring();
@@ -1307,7 +1313,7 @@ public:
              L"--python", script.wstring(), L"--", reportPath.wstring(), prepared.wstring(),
              ignoreAssetWarnings ? L"1" : L"0", inspectOnly ? L"1" : L"0",
              Utf8ToWide(nasOptions)},
-            log, cancel);
+            log, cancel, {}, {}, TemporaryFolderIn(workDir));
         if (cancel && cancel->load()) {
             report.summary = L"工程读取已取消。";
             return report;
@@ -1355,7 +1361,7 @@ public:
             blender,
             {L"--background", L"--disable-autoexec", L"-noaudio", L"--python",
              script.wstring(), L"--", manifest.wstring(), reportPath.wstring()},
-            log, &stop);
+            log, &stop, {}, {}, TemporaryFolderIn(workDir));
         std::string text;
         if (!process.started || process.exitCode != 0 || !ReadFileText(reportPath, text)) {
             summary = !process.started
@@ -1427,7 +1433,7 @@ public:
             blender,
             {L"--background", L"--factory-startup", L"--disable-autoexec", L"-noaudio",
              L"--python", script.wstring(), L"--", image.wstring(), png.wstring()},
-            work / L"generate-preview.log", &stop);
+            work / L"generate-preview.log", &stop, {}, {}, TemporaryFolderIn(work));
         if (stop.load()) {
             error = L"预览生成已取消";
             return false;
@@ -1790,7 +1796,8 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
     const ProcessResult process = RunProcess(
         blender, arguments,
         log, &processStopRequested, std::chrono::milliseconds::zero(),
-        [&] { collectProgress(false); });
+        [&] { collectProgress(false); },
+        request.temporaryDir.empty() ? TemporaryFolderIn(outputDir) : request.temporaryDir);
     processFinished = true;
     frameStartThread.join();
     stopMarkerThread.join();

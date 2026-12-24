@@ -114,9 +114,10 @@ Blender 另存副本 ───────────► preflight/<节点>-<�
   incoming\<task-id>\source.blend
   incoming\<task-id>\outputs\
   failed-results\<task-id>.txt
+  temp\<package-id>\                  （渲染时 Blender 的 TEMP，任务包结束即删除，节点启动时清空）
 ```
 
-修改工程存储目录时，NodeApp 先停止所有写入线程，把受管目录复制到目标同卷临时目录并逐文件比较 SHA-256。任务记录先把托管路径序列化为 `storage://` 相对路径，随后由 `config.json` 的原子替换完成唯一切换；发布成功后内存路径同步换根并清理旧目录。取消、复制失败或校验失败不会改变配置指针。
+修改工程存储目录时，NodeApp 先占住唯一的渲染名额并等本机手上的任务包结束（NAS 任务包在当前帧后结束，剩下的帧退回队列），再停止所有写入线程，把受管目录复制到目标同卷临时目录并逐文件比较 SHA-256。任务记录先把托管路径序列化为 `storage://` 相对路径，随后由 `config.json` 的原子替换完成唯一切换；发布成功后内存路径同步换根并清理旧目录。取消、复制失败或校验失败不会改变配置指针。
 
 NAS 模式的配置为 `storage_mode`、`shared_library_path`、`shared_library_id`、`shared_library_chosen` 和 `default_output_path`。`storage_mode` 为空表示新安装尚未选择；没有这个键的旧配置按 `local` 处理。任务记录增加 `library_id`、`library_root` 和 `output_directory`，旧版本会忽略它们。
 

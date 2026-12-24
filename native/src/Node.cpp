@@ -288,9 +288,8 @@ struct ManagedStorageEntry {
     bool directory = false;
 };
 
-bool CopyManagedStorageToNewRoot(
+bool CheckNewStorageRoot(
     const fs::path& oldRootValue, const fs::path& destinationValue,
-    const std::function<void(int)>& progress, std::atomic<bool>* cancel,
     fs::path& oldRoot, fs::path& newRoot, std::wstring& error) {
     std::error_code pathError;
     oldRoot = AbsoluteNormalPath(oldRootValue, pathError);
@@ -303,11 +302,15 @@ bool CopyManagedStorageToNewRoot(
         error = L"请选择有效的绝对工程存储目录";
         return false;
     }
+    if (SameAbsolutePath(newRoot, newRoot.root_path())) {
+        error = L"不能直接使用磁盘的根目录，请在里面新建一个空文件夹再选择";
+        return false;
+    }
     const bool sameRoot = SameAbsolutePath(oldRoot, newRoot);
     if (PathContains(oldRoot, newRoot) || PathContains(newRoot, oldRoot)) {
         error = sameRoot
-            ? L"选择的目录就是当前工程存储目录"
-            : L"新旧工程存储目录不能互相包含";
+            ? L"现在用的就是这个文件夹"
+            : L"新旧文件夹不能互相包含";
         return false;
     }
     const DWORD targetAttributes = GetFileAttributesW(newRoot.c_str());
@@ -318,7 +321,7 @@ bool CopyManagedStorageToNewRoot(
             return false;
         }
         if (!fs::is_empty(newRoot, pathError) || pathError) {
-            error = L"请选择一个空文件夹作为新的工程存储目录";
+            error = L"这个文件夹里已有内容，请选择一个空文件夹：" + newRoot.wstring();
             return false;
         }
     } else {
@@ -329,10 +332,16 @@ bool CopyManagedStorageToNewRoot(
             return false;
         }
     }
-    if (SameAbsolutePath(newRoot, newRoot.root_path())) {
-        error = L"不能把磁盘根目录直接设为工程存储目录";
+    return true;
+}
+
+bool CopyManagedStorageToNewRoot(
+    const fs::path& oldRootValue, const fs::path& destinationValue,
+    const std::function<void(int)>& progress, std::atomic<bool>* cancel,
+    fs::path& oldRoot, fs::path& newRoot, std::wstring& error) {
+    if (!CheckNewStorageRoot(oldRootValue, destinationValue, oldRoot, newRoot, error))
         return false;
-    }
+    std::error_code pathError;
 
     std::vector<ManagedStorageEntry> entries;
     uint64_t totalBytes = 0;
@@ -2187,6 +2196,13 @@ struct NodeApp::Impl {
     std::optional<int> currentRenderingFrame;
     WorkerActivity currentActivity;
     std::atomic<int> workerAssigned{0};
+    // Set while the files of this computer move: it takes no new work.
+    std::atomic<bool> holdWork{false};
+
+    bool TakeWorker() {
+        int expected = 0;
+        return !holdWork.load() && workerAssigned.compare_exchange_strong(expected, 1);
+    }
     std::atomic<bool> stopRequested{false};
     std::map<std::string, std::shared_ptr<std::atomic<bool>>> jobCancellations;
     http::Server server;
@@ -3665,6 +3681,8 @@ struct NodeApp::Impl {
             const Config config = owner->GetConfig();
             reply(response, {{"ok", true},
                              {"storage_mode", config.UsesLibrary() ? "nas" : "local"},
+                             {"project_storage",
+                              WideToUtf8(config.projectStoragePath.wstring())},
                              {"library", libraryJson(config)},
                              {"company_library", WideToUtf8(company.library.wstring())},
                              {"company_library_error",
@@ -4835,8 +4853,7 @@ struct NodeApp::Impl {
                 response.set_content("project cache miss", "text/plain");
                 return;
             }
-            int expectedAssigned = 0;
-            if (!workerAssigned.compare_exchange_strong(expectedAssigned, 1)) {
+            if (!TakeWorker()) {
                 response.status = 409;
                 response.set_content("worker is busy", "text/plain");
                 return;
@@ -5029,8 +5046,7 @@ struct NodeApp::Impl {
                 if (!owner->mockRenderer_ &&
                     !IsComputerIdleForSharedWork(IdleSeconds(), config.idleAfterSeconds))
                     return refuse(response, 425, L"该电脑正在使用，空闲后接单");
-                int expectedAssigned = 0;
-                if (!workerAssigned.compare_exchange_strong(expectedAssigned, 1))
+                if (!TakeWorker())
                     return refuse(response, 409, L"该电脑正在渲染其他任务");
                 if (item.jobName.empty()) item.jobName = item.jobId;
                 if (item.originName.empty()) item.originName = request.remote_addr;
@@ -6357,7 +6373,9 @@ struct NodeApp::Impl {
     // Requires stateMutex.
     bool CanTakeLocked(const RenderJob& job, const FrameTask& frame) const {
         if (AvailablePeerLocked(&job, &frame)) return true;
-        if (workerAssigned.load() != 0 || Avoids(frame, owner->GetConfig().nodeId)) return false;
+        if (workerAssigned.load() != 0 || holdWork.load() ||
+            Avoids(frame, owner->GetConfig().nodeId))
+            return false;
         if (job.Library()) {
             const auto retry = localLibraryRetryAt.find(job.id);
             if (retry != localLibraryRetryAt.end() &&
@@ -7061,7 +7079,7 @@ struct NodeApp::Impl {
                     jobCopy = jobs[selected];
                     const size_t wantedFrames = std::clamp(
                         jobs[selected].packageSize, size_t{1}, size_t{20});
-                    const bool localBusy = workerAssigned.load() != 0;
+                    const bool localBusy = workerAssigned.load() != 0 || holdWork.load();
                     const auto now = std::chrono::steady_clock::now();
                     for (size_t f = 0; f < jobs[selected].frames.size() &&
                          frameIndices.size() < wantedFrames; ++f) {
@@ -7261,7 +7279,6 @@ struct NodeApp::Impl {
                 }
                 handled = waits = true;
             }
-            int expectedAssigned = 0;
             bool localPause = false;
             if (jobCopy.Library()) {
                 std::scoped_lock lock(stateMutex);
@@ -7271,7 +7288,7 @@ struct NodeApp::Impl {
             }
             if (!handled && !localPause && !jobCancelled->load() &&
                 !Avoids(frameCopies.front(), owner->GetConfig().nodeId) &&
-                workerAssigned.compare_exchange_strong(expectedAssigned, 1)) {
+                TakeWorker()) {
                 WorkItem item;
                 item.taskId = frameCopies.front().taskId;
                 item.jobId = jobCopy.id;
@@ -7742,6 +7759,8 @@ struct NodeApp::Impl {
             std::atomic<bool> packageDone = false;
             std::thread watcher([&] {
                 while (!packageDone.load()) {
+                    if (holdWork.load() && !finishCurrentThenStop.exchange(true))
+                        WriteFileText(item.outputDir / L"stop-after-current", "stop");
                     if (stopRequested.load() ||
                         CurrentLibraryStatus().health == LibraryHealth::Missing)
                         packageStop = true;
@@ -7805,6 +7824,8 @@ struct NodeApp::Impl {
                 request.requiredVersion = item.softwareVersion;
                 request.requiredEngine = item.renderEngine;
                 request.knownMissing = manifest.knownMissing;
+                request.temporaryDir = owner->ProjectStorageDir() / L"temp" /
+                    Utf8ToWide(item.packageId);
                 for (const auto& frame : item.frames) request.frames.push_back(frame.frame);
                 request.outputFormat = item.outputFormat;
                 request.outputExtension = item.outputExtension;
@@ -8333,6 +8354,8 @@ struct NodeApp::Impl {
                 request.config = renderConfig;
                 request.project = item.project;
                 request.outputDir = item.outputDir;
+                request.temporaryDir = owner->ProjectStorageDir() / L"temp" /
+                    Utf8ToWide(cancellationId);
                 for (const auto& frame : item.frames) request.frames.push_back(frame.frame);
                 request.outputFormat = item.outputFormat;
                 request.outputExtension = item.outputExtension;
@@ -8532,14 +8555,15 @@ bool NodeApp::Start(std::wstring& error) {
         return false;
     }
     impl_->stopRequested = false;
-    // No import runs while the node is down, so every work folder left in
-    // preflight\ (and inspection\ from 0.2.x) is an abandoned project copy.
+    // No import and no render runs while the node is down, so every work folder
+    // left in preflight\ (and inspection\ from 0.2.x) is an abandoned project
+    // copy, and temp\ holds files of a Blender that was ended.
     // Releases before 0.3 never removed them; each held a full packed copy.
-    for (const wchar_t* folder : {L"preflight", L"inspection"}) {
+    for (const wchar_t* folder : {L"preflight", L"inspection", L"temp"}) {
         std::error_code ignored;
         const uintmax_t removed = fs::remove_all(ProjectStorageDir() / folder, ignored);
         if (removed > 0)
-            LogInfo("removed abandoned import work files; folder=" + WideToUtf8(folder) +
+            LogInfo("removed abandoned work files; folder=" + WideToUtf8(folder) +
                     "; entries=" + std::to_string(removed));
     }
     impl_->ConfigureServer();
@@ -8584,6 +8608,35 @@ void NodeApp::Stop() {
     if (impl_->cacheThread.joinable()) impl_->cacheThread.join();
     WSACleanup();
     LogInfo("node stopped");
+}
+
+bool NodeApp::HoldWork(std::atomic<bool>* cancel) {
+    impl_->holdWork = true;
+    // Holding the only work slot also keeps other computers from sending work.
+    for (int expected = 0; !impl_->workerAssigned.compare_exchange_strong(expected, 1);
+         expected = 0) {
+        if (cancel && cancel->load()) {
+            impl_->holdWork = false;
+            return false;
+        }
+        Sleep(50);
+    }
+    return true;
+}
+
+void NodeApp::ReleaseWork() {
+    --impl_->workerAssigned;
+    impl_->holdWork = false;
+}
+
+bool NodeApp::CheckStorageDestination(const fs::path& destination, std::wstring& error) const {
+    const auto network = ToNetworkPath(destination);
+    if (GetConfig().UsesLibrary() && network && network->wstring().starts_with(L"\\\\")) {
+        error = L"本机文件要放在这台电脑自己的硬盘上，不能放到 NAS：" + destination.wstring();
+        return false;
+    }
+    fs::path oldRoot, newRoot;
+    return CheckNewStorageRoot(ProjectStorageDir(), destination, oldRoot, newRoot, error);
 }
 
 void NodeApp::SetHostHooks(HostHooks hooks) {
@@ -8891,9 +8944,12 @@ bool NodeApp::MigrateProjectStorage(
         result = L"工程存储迁移前需要暂停节点服务";
         return false;
     }
+    if (!CheckStorageDestination(destination, result)) return false;
     const fs::path currentRoot = ProjectStorageDir();
     fs::path oldRoot;
     fs::path newRoot;
+    std::error_code temporaryError;
+    fs::remove_all(currentRoot / L"temp", temporaryError);
     if (progress) progress(0);
     if (!CopyManagedStorageToNewRoot(
             currentRoot, destination, progress, cancel,
@@ -8945,9 +9001,10 @@ bool NodeApp::MigrateProjectStorage(
     }
     if (progress) progress(100);
     if (retained.empty()) {
-        result = L"工程存储已迁移到：" + newRoot.wstring();
+        result = (GetConfig().UsesLibrary() ? L"本机文件的位置已改为：" : L"工程存储已迁移到：") +
+            newRoot.wstring();
     } else {
-        result = L"工程存储已切换到新目录；以下旧目录仍被占用，可在关闭占用程序后手动删除：\n";
+        result = L"存储位置已切换到新目录；以下旧目录仍被占用，可在关闭占用程序后手动删除：\n";
         for (const auto& path : retained) result += L"• " + path.wstring() + L"\n";
     }
     LogInfo("project storage migrated; from=" + WideToUtf8(oldRoot.wstring()) +

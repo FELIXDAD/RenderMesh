@@ -315,14 +315,17 @@ struct ProcessResult {
 
 // Starts `executable` hidden with stdout/stderr redirected to `logPath`, inside
 // a kill-on-close job object. Polls `stopRequested`, an optional timeout and
-// `progress` (every 100 ms when given) until the process exits.
+// `progress` (every 100 ms when given) until the process exits. With
+// `temporaryFolder`, the process writes its temporary files there instead of
+// in the Windows TEMP folder; the folder is removed at the end.
 ProcessResult RunProcess(
     const fs::path& executable,
     const std::vector<std::wstring>& arguments,
     const fs::path& logPath,
     std::atomic<bool>* stopRequested = nullptr,
     std::chrono::milliseconds timeout = std::chrono::milliseconds::zero(),
-    const std::function<void()>& progress = {});
+    const std::function<void()>& progress = {},
+    const fs::path& temporaryFolder = {});
 std::wstring QuoteCommandLineArgument(const std::wstring& value);
 // Last `maximumBytes` of a text file, starting at a line boundary.
 std::string ReadFileTail(const fs::path& path, uint64_t maximumBytes);
@@ -715,6 +718,13 @@ public:
         std::function<bool(const UpdateOffer&, const fs::path&, std::wstring&)> installUpdate;
     };
     void SetHostHooks(HostHooks hooks);
+    // Waits until this computer renders nothing and keeps new work away, so
+    // that its files can move. A package of a library job ends after its
+    // current frame. False when `cancel` was set; then work goes on.
+    bool HoldWork(std::atomic<bool>* cancel);
+    void ReleaseWork();
+    // Whether the files of this computer can move to this folder.
+    bool CheckStorageDestination(const fs::path& destination, std::wstring& error) const;
 
     // In-process transport test seam. Production peers still come from UDP discovery.
     void InjectPeerForTest(Peer peer);

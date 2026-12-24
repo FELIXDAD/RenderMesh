@@ -379,9 +379,15 @@ RenderMesh.exe storage move <folder> [--json]
   storage check         Examine the NAS library now: connection, permission to
                         write, free space and the computers that use it.
   storage check <folder>  Examine a folder before you select it.
-  storage move <folder> Move the project storage of this computer to an empty
-                        folder. In NAS mode, it contains only logs and small
-                        control files. The node stops while the files move.
+  storage move <folder> Select where this computer stores its local files. The
+                        folder must be empty and on a disk of this computer.
+                        In NAS mode, the local files are only the temporary
+                        files of Blender, frame logs and control files. The
+                        projects and the images stay on the NAS. In local mode,
+                        they include the copies of the projects.
+                        A computer that renders first completes its current
+                        frame (local mode: its current package). Then the node
+                        stops while the files move, and starts again.
 )"},
     {"serve", R"(RenderMesh.exe serve [--port <port>] [--data-dir <folder>]
   Run this computer as a node without the desktop window.
@@ -638,7 +644,9 @@ std::string StorageText(const json& values) {
             (message.empty() ? "" : " - " + message) + "\n" +
         "Free space: " + std::to_string(library.value("free_bytes", uint64_t{0}) >> 30) +
             " GiB\n" +
-        "Images:     " + library.value("default_output", "") + "\n" + company;
+        "Images:     " + library.value("default_output", "") + "\n" +
+        "Local:      " + values.value("project_storage", "") +
+            " (temporary files and logs only)\n" + company;
 }
 
 std::string PeerLine(const json& peer) {
@@ -787,6 +795,7 @@ int Storage(const Arguments& arguments, Reporter& reporter, LocalNode& node, Out
         return reporter.Failure(kExitFailed, reply.value("error", "The operation failed."));
     const json& values = words.empty() ? reply["node"] : reply;
     const json result = {{"storage_mode", values.value("storage_mode", "local")},
+                         {"project_storage", values.value("project_storage", "")},
                          {"library", values.value("library", json::object())},
                          {"company_library", values.value("company_library", "")},
                          {"company_library_error", values.value("company_library_error", "")}};
@@ -1080,7 +1089,7 @@ std::string SettingsText(const json& settings) {
         "Auto-start:   " + onOff("auto_start") +
             (settings.value("silent_auto_start", false) ? ", silent" : "") + "\n" +
         "Storage:      " + (settings.value("storage_mode", "") == "nas"
-            ? "NAS library; logs and control files in " : "local, ") +
+            ? "NAS library; temporary files and logs in " : "local, ") +
             settings.value("project_storage", "") + "\n" +
         "Ports:        TCP " + std::to_string(settings.value("http_port", 0)) + ", UDP " +
             std::to_string(settings.value("discovery_port", 0)) + "\n";
@@ -1271,6 +1280,7 @@ int StorageMove(const Arguments& arguments, Reporter& reporter, LocalNode& node,
                  exitCode))
         return exitCode;
     int shown = -1;
+    bool waiting = false;
     for (;;) {
         Sleep(500);
         const json state = json::parse(
@@ -1289,6 +1299,12 @@ int StorageMove(const Arguments& arguments, Reporter& reporter, LocalNode& node,
         if (!running)
             return reporter.Failure(kExitFailed, "RenderMesh stopped while the files moved. The "
                                     "old folder is still in use.");
+        if (!message.empty()) {
+            if (!arguments.json && !waiting)
+                output.Out("Waiting until this computer completes its current work.\n");
+            waiting = true;
+            continue;
+        }
         const int percent = state.value("percent", 0);
         if (!arguments.json && percent != shown) output.Out(std::to_string(percent) + " %\n");
         shown = percent;
@@ -1402,7 +1418,9 @@ int RunCommandLine(int count, LPWSTR* values) {
                 std::to_string(self.value("idle_after_seconds", 0)) + " s\n" +
             "Renderer:   " + (self.value("renderer_ready", false)
                 ? self.value("renderer_path", "") : std::string("not found")) + "\n" +
-            "Storage:    " + self.value("project_storage", "") + "\n" + StorageText(self);
+            (self.value("storage_mode", "local") == "nas"
+                ? std::string{} : "Storage:    " + self.value("project_storage", "") + "\n") +
+            StorageText(self);
         for (const auto& peer : reply["peers"])
             text += PeerLine(peer);
         if (reply["peers"].empty()) text += "Peer:       none found\n";

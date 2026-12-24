@@ -1,7 +1,7 @@
 """End-to-end test of the company NAS mode with a real NAS and real Blender.
 
 Usage: python test-nas-library.py <RenderMesh-dev.exe> <blender.exe> <nas folder> <local folder>
-                                  [main|changed|outage|queue|retry|versions] [<other blender.exe>]
+                                  [main|changed|outage|queue|retry|local|versions] [<other blender.exe>]
 
 <nas folder> needs a mapped drive letter, for example Z:\\_RenderMesh_test. The
 test writes only to a new subfolder of it and to a new subfolder of <local
@@ -9,6 +9,8 @@ folder>. "queue" checks that a job that cannot start never stops the next one; w
 --reproduce it expects the fault of 0.3.0-nas.1 and proves the documented way out.
 "retry" keeps the progress file of Blender busy, as a reader of it did in 0.3.0-nas.3,
 and starts the full render without anybody who waits for the test frames.
+"local" moves the local files of a computer in the middle of a job, and checks that
+Blender writes its temporary files there and not to the Windows TEMP folder.
 "versions" needs a second Blender version for the second node.
 Two isolated nodes run on this computer: one selects the library with
 the drive letter, the other one with \\\\server\\share. They use their own data
@@ -108,6 +110,15 @@ def check_picture(path):
         found = rows[y][x]
         if any(abs(a - b) > 12 for a, b in zip(found, color)):
             raise SystemExit(f'FAILED: wrong color in {path} at {x},{y}: {found}, expected {color}')
+
+
+def wait_until(condition, text, seconds=120):
+    deadline = time.time() + seconds
+    while not condition():
+        if time.time() > deadline:
+            raise SystemExit('FAILED: ' + text)
+        time.sleep(0.2)
+    log('ok: ' + text)
 
 
 def tree(path):
@@ -473,6 +484,54 @@ def part_retry(farm):
           lines)
 
 
+def part_local(farm):
+    """The local files of a computer can go to another disk while it renders."""
+    before, after = farm.origin.data, os.path.join(farm.local, 'local files')
+    stop, seen = threading.Event(), {'before': 0, 'after': 0, 'windows': []}
+
+    def watch():
+        while not stop.is_set():
+            for name, folder in (('before', before), ('after', after)):
+                seen[name] += len(glob.glob(os.path.join(folder, 'temp', '*', 'blender_*')))
+            seen['windows'] += glob.glob(os.path.join(farm.temp, 'blender_*'))
+            time.sleep(0.02)
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    refused = farm.origin.run('storage', 'move', os.path.join(farm.nas, 'local'), expect=1)
+    check('NAS' in refused.get('error', ''), 'the local files cannot go to the NAS', refused)
+    key = farm.submit('local files')['id']
+    farm.origin.run('test', key, '--frames', '1-12', '--package', '4', '--test-frames', '1',
+                    '--then-start')
+    wait_until(lambda: seen['before'] and farm.origin.run('status')['node']['assigned'],
+               'the computer renders')
+    began = time.time()
+    farm.origin.run('storage', 'move', after)
+    log(f'the local files moved after {time.time() - began:.1f} s')
+    state = farm.origin.run('storage')
+    check(state['storage_mode'] == 'nas' and state['project_storage'].lower() == after.lower(),
+          'the computer uses the new folder and stays in NAS mode', state)
+    check(os.path.isdir(os.path.join(after, 'jobs')) and
+          not os.path.exists(os.path.join(before, 'jobs')), 'the frame logs moved too')
+    job = farm.wait(key, {'completed', 'failed', 'test_failed', 'test_completed'})
+    check(job['stage'] == 'completed' and all(frame['retries'] == 0 for frame in job['frames']),
+          'the job is complete without a failed frame', job)
+    for frame in job['frames']:
+        check_picture(frame['output'])
+    key = farm.add(os.path.join(farm.nas, 'shot', 'shot.blend'), 'after the move', '1-8', '1-8')
+    farm.wait(key, {'test_completed'})
+    wait_until(lambda: seen['after'], 'Blender uses the new folder')
+    stop.set()
+    thread.join()
+    check(seen['before'] and seen['after'] and not seen['windows'],
+          'Blender keeps its temporary files in the local folder', seen)
+    left = [name for name in tree(after) if name.startswith('temp/')]
+    check(not left and not os.listdir(os.path.join(after, 'temp')),
+          'no temporary file is left', left)
+    farm.origin.data = after
+    farm.no_local_copies()
+
+
 def part_versions(farm):
     # The second node has another Blender version. The audio file exists only
     # until the submission, as on a disk of the artist's computer.
@@ -585,7 +644,7 @@ def main():
             part_queue(farm, '--reproduce' in sys.argv)
         else:
             {'main': part_main, 'changed': part_changed, 'outage': part_outage,
-             'retry': part_retry, 'versions': part_versions}[part](farm)
+             'retry': part_retry, 'local': part_local, 'versions': part_versions}[part](farm)
         print(f'NAS_LIBRARY_OK {part}', flush=True)
         done = True
     except BaseException:
