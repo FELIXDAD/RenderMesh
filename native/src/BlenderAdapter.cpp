@@ -1689,12 +1689,20 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
     std::atomic<bool> processFinished = false;
     std::atomic<bool> processStopRequested = false;
     std::thread stopMarkerThread([&] {
+        // A package that ends after its current frame can still be ended at
+        // once: by the switch, by "stop --now" or when the program exits.
+        bool ending = false;
         while (!processFinished.load()) {
             if (stopRequested.load()) {
                 processStopRequested = true;
                 return;
             }
+            if (ending) {
+                Sleep(50);
+                continue;
+            }
             if (fs::is_regular_file(stopMarker)) {
+                ending = true;
                 finishCurrentThenStop = true;
                 if (abortBeforeFirstFrame && abortBeforeFirstFrame->load()) {
                     const DWORD phase = WaitForSingleObject(phaseMutex, 0);
@@ -1704,16 +1712,17 @@ bool BlenderAdapter::RenderPackage(const RenderPackageRequest& request,
                         ReleaseMutex(phaseMutex);
                     }
                 }
-                return;
+                continue;
             }
             if (request.stopAfterCurrentOnActivity &&
                 !IsComputerIdleForSharedWork(IdleSeconds(), request.config.idleAfterSeconds)) {
+                ending = true;
                 finishCurrentThenStop = true;
                 // Detection and marker publication happen in the same thread, so
                 // no second polling interval can start another frame after
                 // activity was observed.
                 WriteFileText(stopMarker, "stop");
-                return;
+                continue;
             }
             Sleep(50);
         }

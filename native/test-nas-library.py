@@ -584,6 +584,16 @@ def part_stop(farm):
     wait_until(lambda: not any(node.run('status')['node']['assigned'] for node in names.values()),
                'both computers are free')
     check(time.time() - began < 6, f'this took {time.time() - began:.1f} s')
+    # "stop" lets the current frames complete. Somebody who then needs the
+    # computer does not have to wait for them.
+    farm.origin.run('resume', key)
+    wait_until(both_render, 'both computers go on after "resume"')
+    farm.origin.run('stop', key)
+    time.sleep(1)
+    pause(farm.worker, 'NAS-WORKER, which completes its last frame,')
+    pause(farm.origin, 'NAS-ORIGIN, which completes its last frame,')
+    for node in names.values():
+        node.run('unpause')
     farm.origin.run('resume', key)
     job = farm.wait(key, {'completed', 'failed'})
     check(job['stage'] == 'completed' and all(row['retries'] == 0 for row in job['frames']),
