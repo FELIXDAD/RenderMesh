@@ -1,5 +1,4 @@
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "Sockets.hpp"
 
 #include "Http.hpp"
 
@@ -17,12 +16,25 @@ constexpr size_t kMaxLineBytes = 16 * 1024;
 constexpr size_t kMaxHeaderCount = 128;
 constexpr int kCancelPollMs = 50;
 
-bool EnsureWinsock() {
+bool EnsureSockets() {
+#ifdef _WIN32
     static const bool ready = [] {
         WSADATA data{};
         return WSAStartup(MAKEWORD(2, 2), &data) == 0;
     }();
     return ready;
+#else
+    return true;
+#endif
+}
+
+// Sockets are stored as uintptr_t so Http.hpp needs no system header.
+constexpr uintptr_t kNoSocket = static_cast<uintptr_t>(INVALID_SOCKET);
+
+void DisableSendDelay(SOCKET socket) {
+    int enabled = 1;
+    setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&enabled),
+               sizeof(enabled));
 }
 
 int Milliseconds(time_t seconds, time_t microseconds) {
@@ -124,11 +136,6 @@ const char* Reason(int status) {
     }
 }
 
-void SetNonBlocking(SOCKET socket) {
-    u_long enabled = 1;
-    ioctlsocket(socket, FIONBIO, &enabled);
-}
-
 // Buffered I/O over a non-blocking socket. Every wait is bounded by the read or
 // write timeout and the optional overall deadline, and polls the cancellation
 // predicate so another thread can abort a transfer within ~50 ms.
@@ -181,13 +188,13 @@ public:
     bool Write(const char* data, size_t size) {
         while (size) {
             const int chunk = static_cast<int>(std::min<size_t>(size, 1024 * 1024));
-            const int sent = send(socket_, data, chunk, 0);
+            const int sent = static_cast<int>(send(socket_, data, chunk, 0));
             if (sent > 0) {
                 data += sent;
                 size -= static_cast<size_t>(sent);
                 continue;
             }
-            if (WSAGetLastError() != WSAEWOULDBLOCK) {
+            if (!SocketWouldBlock()) {
                 error = Error::Write;
                 return false;
             }
@@ -201,13 +208,13 @@ public:
 private:
     int Receive(char* output, size_t capacity) {
         for (;;) {
-            const int count = recv(socket_, output,
-                static_cast<int>(std::min<size_t>(capacity, INT_MAX)), 0);
+            const int count = static_cast<int>(recv(
+                socket_, output, static_cast<int>(std::min<size_t>(capacity, INT_MAX)), 0));
             if (count >= 0) {
                 received += static_cast<uint64_t>(count);
                 return count;
             }
-            if (WSAGetLastError() != WSAEWOULDBLOCK) {
+            if (!SocketWouldBlock()) {
                 error = Error::Read;
                 return -1;
             }
@@ -230,17 +237,9 @@ private:
                 return false;
             }
             const long slice = static_cast<long>(std::min<long long>(remaining, kCancelPollMs));
-            fd_set ready;
-            FD_ZERO(&ready);
-            FD_SET(socket_, &ready);
-            fd_set failed;
-            FD_ZERO(&failed);
-            FD_SET(socket_, &failed);
-            timeval wait{slice / 1000, (slice % 1000) * 1000};
-            const int state = select(0, write ? nullptr : &ready, write ? &ready : nullptr,
-                                     &failed, &wait);
-            if (state > 0) return true;
-            if (state < 0) {
+            const SocketWait state = WaitForSocket(socket_, write, slice);
+            if (state == SocketWait::Ready) return true;
+            if (state == SocketWait::Failed) {
                 error = write ? Error::Write : Error::Read;
                 return false;
             }
@@ -380,7 +379,7 @@ std::string to_string(Error error) {
 
 // ---------------------------------------------------------------- Server
 
-Server::Server() : listener_(INVALID_SOCKET) { EnsureWinsock(); }
+Server::Server() : listener_(kNoSocket) { EnsureSockets(); }
 
 Server::~Server() { stop(); }
 
@@ -401,15 +400,14 @@ void Server::set_write_timeout(time_t seconds, time_t microseconds) {
 }
 
 bool Server::bind_to_port(const std::string& host, int port) {
-    if (!EnsureWinsock()) return false;
+    if (!EnsureSockets()) return false;
     SOCKET socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (socket == INVALID_SOCKET) return false;
-    BOOL exclusive = TRUE;
-    setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
-               reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+    PrepareSocket(socket);
+    ConfigureListener(socket);
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<u_short>(port));
+    address.sin_port = htons(static_cast<uint16_t>(port));
     if (inet_pton(AF_INET, host.c_str(), &address.sin_addr) != 1 ||
         bind(socket, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
         listen(socket, SOMAXCONN) == SOCKET_ERROR) {
@@ -417,7 +415,10 @@ bool Server::bind_to_port(const std::string& host, int port) {
         return false;
     }
     stop();
-    listener_ = socket;
+#ifndef _WIN32
+    SetNonBlocking(socket);
+#endif
+    listener_ = static_cast<uintptr_t>(socket);
     running_ = true;
     return true;
 }
@@ -425,7 +426,7 @@ bool Server::bind_to_port(const std::string& host, int port) {
 int Server::bind_to_any_port(const std::string& host) {
     if (!bind_to_port(host, 0)) return -1;
     sockaddr_in address{};
-    int size = sizeof(address);
+    SocketLength size = sizeof(address);
     if (getsockname(static_cast<SOCKET>(listener_.load()),
                     reinterpret_cast<sockaddr*>(&address), &size) == SOCKET_ERROR)
         return -1;
@@ -433,9 +434,30 @@ int Server::bind_to_any_port(const std::string& host) {
 }
 
 bool Server::listen_after_bind() {
+#ifndef _WIN32
+    // Closing a socket does not reliably end accept() in another thread here,
+    // and the descriptor could be reused. stop() waits for this loop instead.
+    {
+        std::scoped_lock lock(connectionsMutex_);
+        accepting_ = running_.load();
+    }
+    struct AcceptScope {
+        Server& server;
+        ~AcceptScope() {
+            std::scoped_lock lock(server.connectionsMutex_);
+            server.accepting_ = false;
+            server.connectionsChanged_.notify_all();
+        }
+    } acceptScope{*this};
+#endif
     while (running_.load()) {
+#ifndef _WIN32
+        if (WaitForSocket(static_cast<SOCKET>(listener_.load()), false, kCancelPollMs) !=
+            SocketWait::Ready)
+            continue;
+#endif
         sockaddr_in remote{};
-        int size = sizeof(remote);
+        SocketLength size = sizeof(remote);
         const SOCKET client = accept(static_cast<SOCKET>(listener_.load()),
                                      reinterpret_cast<sockaddr*>(&remote), &size);
         if (client == INVALID_SOCKET) {
@@ -443,6 +465,7 @@ bool Server::listen_after_bind() {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
+        PrepareSocket(client);
         char text[INET_ADDRSTRLEN]{};
         inet_ntop(AF_INET, &remote.sin_addr, text, sizeof(text));
         {
@@ -451,13 +474,13 @@ bool Server::listen_after_bind() {
                 closesocket(client);
                 continue;
             }
-            connections_.insert(client);
+            connections_.insert(static_cast<uintptr_t>(client));
         }
         std::thread([this, client, address = std::string(text)] {
-            Serve(client, address);
-            closesocket(client);
+            Serve(static_cast<uintptr_t>(client), address);
             std::scoped_lock lock(connectionsMutex_);
-            connections_.erase(client);
+            closesocket(client);
+            connections_.erase(static_cast<uintptr_t>(client));
             connectionsChanged_.notify_all();
         }).detach();
     }
@@ -466,8 +489,14 @@ bool Server::listen_after_bind() {
 
 void Server::stop() {
     running_ = false;
-    const uintptr_t listener = listener_.exchange(INVALID_SOCKET);
-    if (listener != INVALID_SOCKET) closesocket(static_cast<SOCKET>(listener));
+#ifndef _WIN32
+    {
+        std::unique_lock lock(connectionsMutex_);
+        connectionsChanged_.wait(lock, [&] { return !accepting_; });
+    }
+#endif
+    const uintptr_t listener = listener_.exchange(kNoSocket);
+    if (listener != kNoSocket) closesocket(static_cast<SOCKET>(listener));
     std::unique_lock lock(connectionsMutex_);
     for (uintptr_t connection : connections_)
         shutdown(static_cast<SOCKET>(connection), SD_BOTH);
@@ -477,9 +506,7 @@ void Server::stop() {
 void Server::Serve(uintptr_t socketValue, std::string remoteAddress) {
     const SOCKET socket = static_cast<SOCKET>(socketValue);
     SetNonBlocking(socket);
-    BOOL noDelay = TRUE;
-    setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay),
-               sizeof(noDelay));
+    DisableSendDelay(socket);
     Stream stream(socket, readTimeoutMs_, writeTimeoutMs_,
                   [this] { return !running_.load(); }, {});
     for (;;) {
@@ -589,8 +616,8 @@ struct Client::Outgoing {
 };
 
 Client::Client(std::string host, int port)
-    : host_(std::move(host)), port_(port), socket_(INVALID_SOCKET) {
-    EnsureWinsock();
+    : host_(std::move(host)), port_(port), socket_(kNoSocket) {
+    EnsureSockets();
 }
 
 Client::~Client() { Disconnect(); }
@@ -617,12 +644,12 @@ bool Client::Cancelled() const {
 void Client::stop() {
     stopped_ = true;
     const uintptr_t socket = socket_.load();
-    if (socket != INVALID_SOCKET) shutdown(static_cast<SOCKET>(socket), SD_BOTH);
+    if (socket != kNoSocket) shutdown(static_cast<SOCKET>(socket), SD_BOTH);
 }
 
 void Client::Disconnect() {
-    const uintptr_t socket = socket_.exchange(INVALID_SOCKET);
-    if (socket != INVALID_SOCKET) closesocket(static_cast<SOCKET>(socket));
+    const uintptr_t socket = socket_.exchange(kNoSocket);
+    if (socket != kNoSocket) closesocket(static_cast<SOCKET>(socket));
 }
 
 Result Client::Get(const std::string& path, const Headers& headers) {
@@ -681,7 +708,7 @@ Result Client::SendOnce(const Outgoing& request, bool& retryable) {
     const auto started = Clock::now();
     const Clock::time_point deadline = maxTimeoutMs_ > 0
         ? started + std::chrono::milliseconds(maxTimeoutMs_) : Clock::time_point{};
-    const bool reused = socket_.load() != INVALID_SOCKET;
+    const bool reused = socket_.load() != kNoSocket;
     if (!reused) {
         addrinfo hints{};
         hints.ai_family = AF_INET;
@@ -695,14 +722,14 @@ Result Client::SendOnce(const Outgoing& request, bool& retryable) {
             freeaddrinfo(found);
             return {nullptr, Error::Connection};
         }
+        PrepareSocket(socket);
         SetNonBlocking(socket);
-        BOOL noDelay = TRUE;
-        setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay),
-                   sizeof(noDelay));
-        const int connected = connect(socket, found->ai_addr, static_cast<int>(found->ai_addrlen));
+        DisableSendDelay(socket);
+        const int connected = connect(socket, found->ai_addr, static_cast<SocketLength>(found->ai_addrlen));
+        const bool pending = connected == SOCKET_ERROR && SocketWouldBlock();
         freeaddrinfo(found);
-        socket_ = socket;
-        if (connected == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) {
+        socket_ = static_cast<uintptr_t>(socket);
+        if (connected == SOCKET_ERROR && !pending) {
             Disconnect();
             return {nullptr, Error::Connection};
         }
@@ -720,19 +747,12 @@ Result Client::SendOnce(const Outgoing& request, bool& retryable) {
                 break;
             }
             const long slice = static_cast<long>(std::min<long long>(remaining, kCancelPollMs));
-            fd_set writable;
-            FD_ZERO(&writable);
-            FD_SET(socket, &writable);
-            fd_set failed;
-            FD_ZERO(&failed);
-            FD_SET(socket, &failed);
-            timeval wait{slice / 1000, (slice % 1000) * 1000};
-            const int state = select(0, nullptr, &writable, &failed, &wait);
-            if (state < 0 || FD_ISSET(socket, &failed)) {
+            const SocketWait state = WaitForSocket(socket, true, slice, true);
+            if (state == SocketWait::Failed) {
                 connectError = Error::Connection;
                 break;
             }
-            if (state > 0) break;
+            if (state == SocketWait::Ready) break;
         }
         if (connectError != Error::Success) {
             Disconnect();

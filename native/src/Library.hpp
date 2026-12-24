@@ -39,6 +39,7 @@ struct SharedLibrary {
     std::string id;
     fs::path root;
     fs::path shareRoot;
+    std::string sharePrefix;  // see NetworkSharePrefix
 
     explicit operator bool() const { return !id.empty() && !root.empty(); }
     fs::path JobsDir() const { return root / L"jobs"; }
@@ -71,15 +72,6 @@ struct LibraryStatus {
 
 // ------------------------------------------------------------------- paths
 
-// Network form of a path that other computers can also reach: a UNC path stays
-// as it is and a mapped drive letter becomes \\server\share\... . Returns
-// nothing for a path on a disk of this computer.
-std::optional<fs::path> ToNetworkPath(const fs::path& path);
-// Drive letters of this computer that point to a network share, for example
-// {"Z:", "\\server\share"}.
-std::map<std::string, std::string> MappedNetworkDrives();
-// \\server\share of a network path.
-fs::path NetworkShareRoot(const fs::path& path);
 bool PathIsInside(const fs::path& root, const fs::path& candidate);
 // Builds the library description without touching the network.
 SharedLibrary LibraryAt(const fs::path& networkRoot, std::string id);
@@ -90,12 +82,6 @@ fs::path ResolveLibraryReference(const SharedLibrary& library, std::string_view 
 // True for a relative path with forward slashes and without "..", drive or
 // stream parts.
 bool IsSafeRelativePath(std::string_view path);
-
-// Chinese explanation of a Windows file error on a network path.
-std::wstring DescribeNetworkError(DWORD code);
-// The server or the connection failed, as opposed to a missing file or a
-// permission problem. Such errors are worth a retry.
-bool IsNetworkOutage(DWORD code);
 
 // ----------------------------------------------------------------- library
 
@@ -152,16 +138,6 @@ CompanyDefaults ReadCompanyDefaults();
 
 // ---------------------------------------------------------------- manifest
 
-struct FileStamp {
-    uint64_t size = 0;
-    uint64_t modified = 0;  // FILETIME of the server
-    bool directory = false;
-
-    // File servers can round the time by up to two seconds.
-    bool Matches(const FileStamp& other) const;
-};
-bool ReadFileStamp(const fs::path& path, FileStamp& stamp, DWORD& error);
-
 struct LibraryAsset {
     std::string reference;
     FileStamp stamp;
@@ -204,8 +180,6 @@ AssetVerdict VerifyLibraryAssets(const SharedLibrary& library,
 
 // ----------------------------------------------------------------- cleanup
 
-// Deletes a folder without following links or junctions.
-bool RemoveTree(const fs::path& path);
 // Takes a job of `ownerNodeId` out of the library. The folder is renamed first
 // and deleted by SweepLibrary. Refuses a job of another computer. Finished
 // images are in the output folder and are never touched.
@@ -223,11 +197,9 @@ void SweepLibrary(const SharedLibrary& library, const std::string& nodeId,
 void RemoveStrayLibraryFolders(const SharedLibrary& library, const fs::path& below);
 
 // Moves a folder; waits for virus scanners that still hold a new file.
-bool MoveFolder(const fs::path& from, const fs::path& to, DWORD& error);
+bool MoveFolder(const fs::path& from, const fs::path& to, SystemError& error);
 
 #ifdef RM_DEV_TOOLS
-// The self-test has no NAS: treat folders on a local disk as network folders.
-void AllowLocalLibraryForSelfTest(bool allow);
 // Milliseconds that the mock renderer needs for one frame.
 inline std::atomic<int> gMockFrameTime{150};
 bool RunLibrarySelfTest(const fs::path& root, std::wstring& report);

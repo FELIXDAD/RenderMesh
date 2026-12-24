@@ -20,6 +20,29 @@
                          单帧结果回传 Origin
 ```
 
+## 平台层
+
+调度、传输、缓存、任务记录、命令行和 Blender 适配器在两种系统上是同一份源码。系统调用集中在两个头文件之后：
+
+| 文件 | 内容 |
+| --- | --- |
+| `src/Platform.hpp` | 文件移动与属性、磁盘空间、随机数、哈希、空闲时间、网卡列表、Blender 查找、帧阶段锁、防睡眠 |
+| `src/Sockets.hpp` | Winsock 与 POSIX 套接字的差异 |
+| `src/PlatformWindows.cpp` | Windows 实现，也包含 `File`、`Sha256` 和 `RunProcess` |
+| `mac/PlatformMac.mm` | macOS 实现：CommonCrypto、SecRandom、IOKit、posix_spawn |
+| `src/WinMain.cpp` / `mac/app/*.swift` | 各自的原生界面；Mac 通过 `mac/Bridge.mm` 在同一进程内使用 `NodeApp` |
+
+macOS 与 Windows 的对应关系：
+
+- Blender 进程放入独立进程组，停止时结束整个进程组。RenderMesh 异常退出时，一个等待管道关闭的守护 shell 结束该进程组，作用等同于 `KILL_ON_JOB_CLOSE`。
+- 帧阶段锁使用临时文件上的 `flock`，代替命名 mutex；Blender 退出时系统自动释放。
+- 单实例使用数据目录中 `instance.lock` 的 `flock`。
+- 空闲时间取 IOKit `HIDIdleTime` 与会话输入时间的较小值，因此屏幕共享的操作也算作使用。
+- `/v1/update/*` 在 Mac 节点上返回 404，Mac 节点也不请求更新包。两种节点的发现、配对、派发和结果协议没有区别，协议版本不变。
+- Mac 节点在 CPU 型号后附加“(macOS)”。这是展示文本，旧版本也能显示；界面据此提醒混合系统。
+
+**跨系统路径**由提交电脑处理。预检脚本把 Windows 相对路径中的反斜杠转换为本机形式；工程在 Mac 上提交且输出为盘符或 UNC 路径时，主输出和 File Output 目录映射到工程旁的 `RenderMesh Output/<盘符>/…`，并在报告的 `redirected_outputs`、`warnings` 和摘要中列出。`tex` 工程包内的名称统一为 NFC，工程中的引用同步改写。Worker 始终渲染到自己的任务沙箱，只回传逻辑路径，不会得到提交电脑的绝对路径。
+
 ## 渲染软件适配器
 
 与具体 DCC 相关的代码集中在 `RenderAdapter` 接口（`native/src/Render.hpp`）之后：工程扩展名、可执行文件定位与配置、预检/按需打包（`Prepare`，含只检查不另存的 `inspectOnly` 模式）、Worker 兼容性检查、任务包渲染和预览转换。调度、传输、缓存、任务记录、界面和命令行只处理与软件无关的 `PreflightReport`、任务包和结果清单。`RenderJob` 与 `WorkItem` 携带 `software` 字段（当前为 `blender`），节点用 `X-RM-Software` 请求头声明任务所需软件，旧节点忽略该头。`BlenderAdapter.cpp` 是第一个实现；以后接入 C4D（Octane、Redshift 等渲染器插件）时新增一个适配器并在 `RenderAdapters()` 中登记，不需要修改调度和传输层。
@@ -42,9 +65,9 @@ Origin 在写入任务快照的同时计算 SHA-256。协议 v9 先查询远端�
 
 预检只启动一次 Blender：同一个脚本读取场景设置、帧范围、输出和合成器信息，检查外部文件，并在需要时打包和另存。它把外部文件分为四类：缺失；位于 `tex` 内（由工程包传输）；可打包（`tex` 之外的图像、字体、声音、链接库和体积）；不可打包（影片、序列、缓存等，仅报告，并把相对路径改为绝对路径以便本机仍可读取）。发现素材、插件或节点问题时先返回可见警告，不创建任务。用户显式选择“无视警告”后，第二次准备会跳过全部预检警告和未定义节点扫描；只要源工程仍可读取并复制，就直接创建待上传任务。发起端预检不渲染任何提交帧，真实出图兼容性由只在参与 Worker 上运行的测试帧确认。该选择写入后台日志，最终渲染结果由提交者负责确认。
 
-Worker 的兼容性检查不先打开提交的 `.blend`，而是在空白 Blender 后台进程中核对主/次版本、渲染引擎和 GPU，避免旧 Blender 因无法打开新工程而只留下不可操作的笼统错误。插件安装、启用和版本清单不参与兼容判断；协议 v6 仍向旧节点发送空插件列表，接收端也忽略旧任务中的非空插件字段。Cycles GPU 必须报告已启用的非 CPU Cycles 设备；Eevee 必须成功建立真实 GPU 渲染上下文并完成 1×1 空白场景探针。兼容性、磁盘容量或协议能力等确定性拒绝在当前进程内按“任务+节点”记忆，该任务不再冲击同一节点；Worker 忙、电脑恢复使用或网络抖动只退避 5 秒。两类失败都会立即继续尝试其他 Worker，若没有可用节点则由本机兜底；新任务或应用重启后会重新探测，以便识别刚升级的 Blender/GPU 环境。拒绝原因写入持久日志。
+Worker 的兼容性检查不先打开提交的 `.blend`，而是在空白 Blender 后台进程中核对主/次版本、渲染引擎和 GPU，避免旧 Blender 因无法打开新工程而只留下不可操作的笼统错误。插件安装、启用和版本清单不参与兼容判断；协议 v6 仍向旧节点发送空插件列表，接收端也忽略旧任务中的非空插件字段。Cycles GPU 必须报告已启用的非 CPU Cycles 设备（依次尝试用户首选后端、OptiX、CUDA、HIP、oneAPI、Metal）；Eevee 必须成功建立真实 GPU 渲染上下文并完成 1×1 空白场景探针。兼容性、磁盘容量或协议能力等确定性拒绝在当前进程内按“任务+节点”记忆，该任务不再冲击同一节点；Worker 忙、电脑恢复使用或网络抖动只退避 5 秒。两类失败都会立即继续尝试其他 Worker，若没有可用节点则由本机兜底；新任务或应用重启后会重新探测，以便识别刚升级的 Blender/GPU 环境。拒绝原因写入持久日志。
 
-每个 Blender 可执行文件在当前 RenderMesh 进程内首次使用前都要通过 readiness bootstrap：以 `--background --factory-startup --disable-autoexec` 启动，不打开工程；只有在 Blender 自己解析出的配置目录中不存在 `userpref.blend` 时才保存默认偏好，并以原子就绪文件确认完成。启动超过 15 秒会由 Windows Job Object 终止，避免首次配置界面或安装渠道启动器永久占住 Worker。随后预检、兼容检查和正式渲染仍读取正常用户配置；Cycles GPU 只在当前子进程内选择一个后端，不持久化覆盖用户偏好。
+每个 Blender 可执行文件在当前 RenderMesh 进程内首次使用前都要通过 readiness bootstrap：以 `--background --factory-startup --disable-autoexec` 启动，不打开工程；只有在 Blender 自己解析出的配置目录中不存在 `userpref.blend` 时才保存默认偏好，并以原子就绪文件确认完成。启动超过 15 秒（macOS 首次验证应用包较慢，上限为 120 秒）会由 Windows Job Object 或进程组终止，避免首次配置界面或安装渠道启动器永久占住 Worker。随后预检、兼容检查和正式渲染仍读取正常用户配置；Cycles GPU 只在当前子进程内选择一个后端，不持久化覆盖用户偏好。
 
 正式渲染必须在进度清单中完成全部请求帧，或明确处于“电脑恢复使用后完成当前帧”的部分完成状态；仅有 Blender 退出码 0 不能视为成功。远端 Blender 若在 10 秒内正常退出但没有生成任何请求帧，Worker 会清理本次空结果并自动重启同一包一次。再次失败会把非空错误、日志尾部和 failed 状态回传 Origin，Origin 同步写入任务详情与持久日志。
 

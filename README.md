@@ -4,13 +4,13 @@
 
 # RenderMesh
 
-**把局域网内空闲的 Windows 电脑用于 Blender 动画渲染。**
+**把局域网内空闲的 Windows 和 Mac 电脑用于 Blender 动画渲染。**
 
 RenderMesh 把动画分成多个帧任务，交给其他电脑渲染，再把图像收回提交电脑。每台电脑都可以提交任务，也可以提供算力。无需部署中心服务器。
 
-原生 C++ 桌面程序，当前版本 **0.4.1**。只有一个约 2 MB 的 `RenderMesh.exe`，不用安装，下载后直接运行。RenderMesh 本身不需要 Python 或 .NET；渲染需要单独安装 Blender。
+原生桌面程序，当前版本 **0.4.1**，有 Windows 版和 macOS 版。Windows 版只有一个约 2 MB 的 `RenderMesh.exe`，不用安装，下载后直接运行。macOS 版用于 Apple 芯片的 Mac。两个版本使用同一套节点核心和网络协议，可以在同一个匹配 ID 下互相派发任务。RenderMesh 本身不需要 Python 或 .NET；渲染需要单独安装 Blender。
 
-[下载 RenderMesh.exe](https://github.com/FELIXDAD/RenderMesh/releases/latest/download/RenderMesh.exe) · [版本说明](https://github.com/FELIXDAD/RenderMesh/releases/latest) · [使用指南](docs/USER_GUIDE.md) · [命令行](docs/CLI.md) · [从源码构建](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/FELIXDAD/RenderMesh/issues)
+[下载 Windows 版 RenderMesh.exe](https://github.com/FELIXDAD/RenderMesh/releases/latest/download/RenderMesh.exe) · [下载 Mac 版 RenderMesh.dmg](https://github.com/FELIXDAD/RenderMesh/releases/latest/download/RenderMesh.dmg) · [版本说明](https://github.com/FELIXDAD/RenderMesh/releases/latest) · [使用指南](docs/USER_GUIDE.md) · [macOS 版说明](docs/MACOS.md) · [命令行](docs/CLI.md) · [从源码构建](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/FELIXDAD/RenderMesh/issues)
 
 ## 可以做什么
 
@@ -28,17 +28,21 @@ RenderMesh 把动画分成多个帧任务，交给其他电脑渲染，再把图
 
 | 项目 | 要求 |
 | --- | --- |
-| 系统 | Windows 10/11，x64 |
+| 系统 | Windows 10/11 x64；macOS 14 或更高版本，Apple 芯片 |
 | 渲染软件 | Blender；建议各台电脑使用相同主、次版本，不同版本能渲染时也会参与 |
 | 渲染引擎 | Eevee、Cycles CPU、Cycles GPU |
-| GPU 任务 | 工作电脑须通过对应 GPU 检查；Cycles GPU 任务不会自动改用 CPU |
+| GPU 任务 | 工作电脑须通过对应 GPU 检查；Cycles GPU 任务不会自动改用 CPU。Windows 使用 OptiX、CUDA、HIP 或 oneAPI，Mac 使用 Metal |
 | 网络 | 可信局域网，默认 UDP 8390、TCP 8391 |
 | 输出 | 使用逐帧图像序列，例如 PNG 或 OpenEXR |
 | 磁盘 | 能容纳工程副本、传输缓存和渲染结果 |
 
+Mac 与 Windows 混合渲染同一段动画时，画面可能有细微差异，见 [macOS 版说明](docs/MACOS.md#3-mac-与-windows-一起渲染)。
+
 当前适配器只支持 Blender。RenderMesh 按帧分工，不把同一帧拆给多台电脑。第三方插件、模拟缓存和不可打包的外部文件需要自行准备一致的环境。
 
 ## 第一次渲染
+
+以下为 Windows 步骤；Mac 的安装和首次打开见 [macOS 版说明](docs/MACOS.md)。
 
 1. 在每台电脑下载 [RenderMesh.exe](https://github.com/FELIXDAD/RenderMesh/releases/latest/download/RenderMesh.exe)，放进固定的文件夹，双击运行。如果双击没有反应，或 Windows 提示“已保护你的电脑”：右键 `RenderMesh.exe`，选“属性”，勾选“解除锁定”，点“确定”，再双击。原因是程序没有商业代码签名，Windows 会拦截从网上下载的文件。每次手动下载后做一次；通过局域网更新装上的新版本通常不会被拦。
 2. 安装 Blender。在设置页确认其可执行文件路径；自定义安装位置可用“手动指定…”选择。
@@ -65,7 +69,7 @@ $job = (.\RenderMesh.exe submit "D:\Projects\shot.blend" --name shot010 --wait -
 
 ## 数据和网络
 
-配置、日志和任务记录默认保存在 `%LOCALAPPDATA%\RenderMesh`。工程副本、缓存和 Blender 临时文件的位置可以在设置页更改（本地模式是“工程存储”，NAS 模式是“本机文件”）。原始工程与最终输出使用各自的文件路径。
+配置、日志和任务记录默认保存在 `%LOCALAPPDATA%\RenderMesh`，Mac 上为 `~/Library/Application Support/RenderMesh`。工程副本、缓存和 Blender 临时文件的位置可以在设置页更改（本地模式是“工程存储”，NAS 模式是“本机文件”）。原始工程与最终输出使用各自的文件路径。
 
 RenderMesh 使用明文 HTTP 传输数据。六位匹配 ID 用于局域网配对，不是企业身份认证。只在可信 LAN/VLAN 内使用，不要把服务端口映射到互联网。运行时没有安装 Windows 服务；开机自启由用户在设置页选择。详见 [安全说明](docs/SECURITY.md)。
 
@@ -77,13 +81,14 @@ RenderMesh 使用明文 HTTP 传输数据。六位匹配 ID 用于局域网配�
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native\build.ps1 -Configuration Release
 ```
 
-产物为 `native/build/Release/RenderMesh.exe`。[开发指南](docs/DEVELOPMENT.md) 包含工具链安装、自检、真实 Blender 测试及打包步骤。
+产物为 `native/build/Release/RenderMesh.exe`。macOS 版在 Mac 上运行 `native/mac/build.sh`，产物为 `native/build/mac/Release/RenderMesh.app`。[开发指南](docs/DEVELOPMENT.md) 包含工具链安装、自检、真实 Blender 测试及打包步骤。
 
 ## 项目文档
 
 | 文档 | 内容 |
 | --- | --- |
 | [使用指南](docs/USER_GUIDE.md) | 安装、组网、提交任务、输出、设置和排错 |
+| [macOS 版说明](docs/MACOS.md) | Mac 的安装、权限、GPU、跨系统渲染和差异 |
 | [命令行](docs/CLI.md) | 命令、参数、JSON、状态与退出码 |
 | [开发指南](docs/DEVELOPMENT.md) | 构建、测试、打包和贡献说明 |
 | [架构](docs/ARCHITECTURE.md) | 调度、传输、缓存、持久化和适配器 |
@@ -94,4 +99,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native\build.ps1 -Conf
 
 项目采用 [Apache-2.0](LICENSE) 许可证，Copyright 2026 RenderMesh contributors。第三方组件及其许可证见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-使用 [nlohmann/json](https://github.com/nlohmann/json) 处理 JSON，部分托盘状态图标源自 Microsoft Fluent UI System Icons。调度设计参考 OpenCue 的帧任务模型和工作站自愿接单方式。Blender 需单独安装，未包含在下载包中。
+使用 [nlohmann/json](https://github.com/nlohmann/json) 处理 JSON，Windows 版部分托盘状态图标源自 Microsoft Fluent UI System Icons。调度设计参考 OpenCue 的帧任务模型和工作站自愿接单方式。Blender 需单独安装，未包含在下载包中。

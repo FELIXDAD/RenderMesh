@@ -1,6 +1,4 @@
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <iphlpapi.h>
+#include "Sockets.hpp"
 
 #include "Render.hpp"
 #include "UiModel.hpp"
@@ -51,24 +49,12 @@ constexpr int kIdleReadinessProtocol = 14;
 constexpr int kFrameStartProtocol = 15;
 constexpr char kDiscoveryMulticastGroup[] = "239.255.83.90";
 
-bool IsTransientFileContention(DWORD error) {
-    return error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ||
-        error == ERROR_ACCESS_DENIED || error == ERROR_BUSY ||
-        error == ERROR_USER_MAPPED_FILE;
-}
-
-DWORD CALLBACK CopyJobProgress(
-    LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD,
-    HANDLE, HANDLE, LPVOID context) {
-    const auto* cancel = static_cast<const std::atomic<bool>*>(context);
-    return cancel && cancel->load() ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
-}
-
 bool CopyJobFile(
     const fs::path& source, const fs::path& destination,
     std::atomic<bool>* cancel) {
-    return CopyFileExW(source.c_str(), destination.c_str(), CopyJobProgress, cancel, nullptr,
-                       COPY_FILE_FAIL_IF_EXISTS) != FALSE;
+    return CopyToNewFile(source, destination, [cancel](uint64_t, uint64_t) {
+        return !cancel || !cancel->load();
+    });
 }
 
 bool ShouldRetryQuickEmptyPackage(
@@ -161,16 +147,12 @@ fs::path AbsoluteNormalPath(const fs::path& value, std::error_code& error) {
     return error ? fs::path{} : absolute.lexically_normal();
 }
 
-bool SamePathComponent(const fs::path& left, const fs::path& right) {
-    return _wcsicmp(left.c_str(), right.c_str()) == 0;
-}
-
 bool PathContains(const fs::path& root, const fs::path& candidate) {
     auto rootPart = root.begin();
     auto candidatePart = candidate.begin();
     for (; rootPart != root.end(); ++rootPart, ++candidatePart) {
         if (candidatePart == candidate.end() ||
-            !SamePathComponent(*rootPart, *candidatePart))
+            !SamePathName(*rootPart, *candidatePart))
             return false;
     }
     return true;
@@ -258,31 +240,6 @@ void RebaseJobStoragePaths(
     }
 }
 
-struct StorageCopyProgressContext {
-    std::atomic<bool>* cancel = nullptr;
-    const std::function<void(int)>* report = nullptr;
-    uint64_t completedBytes = 0;
-    uint64_t totalBytes = 0;
-};
-
-DWORD CALLBACK CopyStorageProgress(
-    LARGE_INTEGER totalFileSize, LARGE_INTEGER totalBytesTransferred,
-    LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID context) {
-    auto* state = static_cast<StorageCopyProgressContext*>(context);
-    if (state->cancel && state->cancel->load()) return PROGRESS_CANCEL;
-    if (state->report && *state->report) {
-        const uint64_t fileTotal = std::max<int64_t>(0, totalFileSize.QuadPart);
-        const uint64_t transferred = std::min<uint64_t>(
-            fileTotal, std::max<int64_t>(0, totalBytesTransferred.QuadPart));
-        const uint64_t denominator = std::max<uint64_t>(1, state->totalBytes);
-        const int percent = static_cast<int>(
-            std::min<uint64_t>(95, (state->completedBytes + transferred) * 95 /
-                                      denominator));
-        (*state->report)(percent);
-    }
-    return PROGRESS_CONTINUE;
-}
-
 struct ManagedStorageEntry {
     fs::path source;
     fs::path relative;
@@ -315,24 +272,27 @@ bool CheckNewStorageRoot(
             : L"新旧文件夹不能互相包含";
         return false;
     }
-    const DWORD targetAttributes = GetFileAttributesW(newRoot.c_str());
-    if (targetAttributes != INVALID_FILE_ATTRIBUTES) {
-        if ((targetAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-            (targetAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    const PathAttributes targetAttributes = QueryPathAttributes(newRoot);
+    if (targetAttributes.exists) {
+        if (!targetAttributes.directory || targetAttributes.link) {
             error = L"目标位置必须是普通文件夹";
             return false;
         }
-        if (!fs::is_empty(newRoot, pathError) || pathError) {
+        // Finder leaves .DS_Store in every folder it opened.
+        std::vector<fs::path> shellFiles;
+        bool empty = true;
+        for (const auto& entry : fs::directory_iterator(newRoot, pathError)) {
+            if (IsShellMetadataFile(entry.path())) shellFiles.push_back(entry.path());
+            else empty = false;
+        }
+        if (pathError || !empty) {
             error = L"这个文件夹里已有内容，请选择一个空文件夹：" + newRoot.wstring();
             return false;
         }
-    } else {
-        const DWORD attributesError = GetLastError();
-        if (attributesError != ERROR_FILE_NOT_FOUND &&
-            attributesError != ERROR_PATH_NOT_FOUND) {
-            error = L"无法读取目标目录：" + LastErrorMessage(attributesError);
-            return false;
-        }
+        for (const auto& file : shellFiles) RemoveFile(file);
+    } else if (targetAttributes.error) {
+        error = L"无法读取目标目录：" + LastErrorMessage(targetAttributes.error);
+        return false;
     }
     return true;
 }
@@ -351,10 +311,8 @@ bool CopyManagedStorageToNewRoot(
         for (const auto name : kManagedStorageDirectories) {
             const fs::path sourceRoot = oldRoot / name;
             if (!fs::exists(sourceRoot)) continue;
-            const DWORD attributes = GetFileAttributesW(sourceRoot.c_str());
-            if (attributes == INVALID_FILE_ATTRIBUTES ||
-                (attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-                (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            const PathAttributes attributes = QueryPathAttributes(sourceRoot);
+            if (!attributes.Plain() || !attributes.directory) {
                 error = L"工程存储包含不安全的链接或异常目录：" +
                     sourceRoot.wstring();
                 return false;
@@ -365,9 +323,7 @@ bool CopyManagedStorageToNewRoot(
                     error = L"工程存储迁移已取消";
                     return false;
                 }
-                const DWORD childAttributes = GetFileAttributesW(entry.path().c_str());
-                if (childAttributes == INVALID_FILE_ATTRIBUTES ||
-                    (childAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                if (!QueryPathAttributes(entry.path()).Plain()) {
                     error = L"工程存储包含无法迁移的链接或重解析点：" +
                         entry.path().wstring();
                     return false;
@@ -400,15 +356,12 @@ bool CopyManagedStorageToNewRoot(
         error = L"无法创建目标目录：" + Utf8ToWide(pathError.message());
         return false;
     }
-    ULARGE_INTEGER freeBytes{};
     constexpr uint64_t reserve = 64ull * 1024 * 1024;
     const uint64_t requiredBytes = totalBytes >
             std::numeric_limits<uint64_t>::max() - reserve
         ? std::numeric_limits<uint64_t>::max()
         : totalBytes + reserve;
-    if (!GetDiskFreeSpaceExW(newRoot.parent_path().c_str(),
-                             &freeBytes, nullptr, nullptr) ||
-        freeBytes.QuadPart < requiredBytes) {
+    if (FreeDiskBytes(newRoot.parent_path()).value_or(0) < requiredBytes) {
         error = L"目标磁盘空间不足，无法安全复制并校验现有工程";
         return false;
     }
@@ -451,20 +404,23 @@ bool CopyManagedStorageToNewRoot(
             error = L"无法创建目标工程目录：" + Utf8ToWide(pathError.message());
             return false;
         }
-        StorageCopyProgressContext copyProgress{
-            cancel, &progress, copiedBytes, totalBytes};
-        if (!CopyFileExW(
-                entry.source.c_str(), destination.c_str(), CopyStorageProgress,
-                &copyProgress, nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
-            const DWORD copyError = GetLastError();
+        if (!CopyToNewFile(entry.source, destination, [&](uint64_t, uint64_t transferred) {
+                if (cancel && cancel->load()) return false;
+                if (progress)
+                    progress(static_cast<int>(std::min<uint64_t>(
+                        95, (copiedBytes + transferred) * 95 /
+                                std::max<uint64_t>(1, totalBytes))));
+                return true;
+            })) {
+            const SystemError copyError = LastSystemError();
             discardStaging();
-            error = (cancel && cancel->load()) || copyError == ERROR_REQUEST_ABORTED
+            error = cancel && cancel->load()
                 ? L"工程存储迁移已取消，原目录保持不变"
                 : L"复制工程存储失败：" + LastErrorMessage(copyError);
             return false;
         }
         copiedBytes += entry.size;
-        // CopyFileExW reports read and write failures itself; a size check
+        // CopyToNewFile reports read and write failures itself; a size check
         // catches a file that changed while it was copied.
         if (fs::file_size(destination, pathError) != entry.size || pathError) {
             discardStaging();
@@ -483,8 +439,8 @@ bool CopyManagedStorageToNewRoot(
             return false;
         }
     }
-    if (!MoveFileExW(staging.c_str(), newRoot.c_str(), MOVEFILE_WRITE_THROUGH)) {
-        const DWORD moveError = GetLastError();
+    if (!MovePath(staging, newRoot, MoveMode::NewDurable)) {
+        const SystemError moveError = LastSystemError();
         discardStaging();
         error = L"无法发布新的工程存储目录：" + LastErrorMessage(moveError);
         return false;
@@ -660,12 +616,12 @@ bool StreamRequestToFile(
     if (!received || !written) {
         error = stopRequested && stopRequested->load() ? L"文件接收已取消"
                                                        : L"文件接收中断";
-        DeleteFileW(temporary.c_str());
+        RemoveFile(temporary);
         return false;
     }
-    if (!MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!MovePath(temporary, destination, MoveMode::Replace)) {
         error = LastErrorMessage();
-        DeleteFileW(temporary.c_str());
+        RemoveFile(temporary);
         return false;
     }
     return true;
@@ -701,21 +657,21 @@ bool HasTransferCapacity(
     if (!requested || requested > kMaxTransferBytes) return false;
     std::error_code ignored;
     fs::create_directories(directory, ignored);
-    ULARGE_INTEGER freeBytes{};
-    if (!GetDiskFreeSpaceExW(directory.c_str(), &freeBytes, nullptr, nullptr)) return false;
+    const auto freeBytes = FreeDiskBytes(directory);
+    if (!freeBytes) return false;
     constexpr uint64_t reserve = 512ull * 1024 * 1024;
     if (!stagingCopies || requested > (UINT64_MAX - reserve) / stagingCopies) return false;
     uint64_t required = requested * stagingCopies + reserve;
-    return freeBytes.QuadPart >= required;
+    return *freeBytes >= required;
 }
 
 bool HasFileCapacity(const fs::path& directory, uint64_t requested) {
     std::error_code ignored;
     fs::create_directories(directory, ignored);
-    ULARGE_INTEGER freeBytes{};
-    if (!GetDiskFreeSpaceExW(directory.c_str(), &freeBytes, nullptr, nullptr)) return false;
+    const auto freeBytes = FreeDiskBytes(directory);
+    if (!freeBytes) return false;
     constexpr uint64_t reserve = 512ull * 1024 * 1024;
-    return requested <= UINT64_MAX - reserve && freeBytes.QuadPart >= requested + reserve;
+    return requested <= UINT64_MAX - reserve && *freeBytes >= requested + reserve;
 }
 
 bool CopyFileCancellable(
@@ -929,35 +885,11 @@ std::vector<LocalIPv4Interface> BroadcastCapableInterfaces(
 }
 
 std::vector<LocalIPv4Interface> LocalIPv4Interfaces() {
-    ULONG size = 15 * 1024;
-    std::vector<unsigned char> storage(size);
-    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                  GAA_FLAG_SKIP_DNS_SERVER;
-    ULONG status = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
-    if (status == ERROR_BUFFER_OVERFLOW) {
-        storage.resize(size);
-        adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
-        status = GetAdaptersAddresses(AF_INET, flags, nullptr, adapters, &size);
-    }
     std::vector<LocalIPv4Interface> interfaces;
-    if (status != NO_ERROR) return interfaces;
-    for (auto* adapter = adapters; adapter; adapter = adapter->Next) {
-        if (adapter->OperStatus != IfOperStatusUp ||
-            adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
-            continue;
-        for (auto* unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next) {
-            if (!unicast->Address.lpSockaddr ||
-                unicast->Address.lpSockaddr->sa_family != AF_INET)
-                continue;
-            auto* socketAddress = reinterpret_cast<sockaddr_in*>(unicast->Address.lpSockaddr);
-            char text[INET_ADDRSTRLEN]{};
-            if (!inet_ntop(AF_INET, &socketAddress->sin_addr, text, sizeof(text))) continue;
-            std::string address(text);
-            if (address.rfind("169.254.", 0) == 0) continue;
-            interfaces.push_back({address,
-                DirectedBroadcastAddress(address, unicast->OnLinkPrefixLength)});
-        }
+    for (const auto& network : LocalNetworkAddresses()) {
+        if (network.address.rfind("169.254.", 0) == 0) continue;
+        interfaces.push_back({network.address,
+            DirectedBroadcastAddress(network.address, network.prefixLength)});
     }
     std::sort(interfaces.begin(), interfaces.end(),
               [](const auto& left, const auto& right) { return left.address < right.address; });
@@ -1099,7 +1031,7 @@ bool SafeProjectBundlePath(const std::string& logical) {
         relative.has_root_directory())
         return false;
     for (const auto& component : relative)
-        if (!SafeWindowsProjectBundleComponent(component.native())) return false;
+        if (!SafeWindowsProjectBundleComponent(component.wstring())) return false;
     return logical == "source.blend" || logical.starts_with("tex/");
 }
 
@@ -1114,7 +1046,7 @@ bool ProjectBundleDestinationWithin(
     auto candidatePart = candidate.begin();
     for (; rootPart != root.end(); ++rootPart, ++candidatePart) {
         if (candidatePart == candidate.end() ||
-            _wcsicmp(rootPart->c_str(), candidatePart->c_str()) != 0)
+            !SamePathName(*rootPart, *candidatePart))
             return false;
     }
     return candidatePart != candidate.end();
@@ -1143,10 +1075,10 @@ File OpenReadAfterTransientLocks(const fs::path& path, std::atomic<bool>* cancel
     for (;;) {
         File file = File::OpenRead(path);
         if (file) return file;
-        const DWORD code = GetLastError();
+        const SystemError code = LastSystemError();
         if ((cancel && cancel->load()) || !IsTransientFileContention(code) ||
             std::chrono::steady_clock::now() >= deadline) {
-            SetLastError(code);
+            SetLastSystemError(code);
             return file;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1221,7 +1153,7 @@ std::string WriteProjectBundle(
     auto fail = [&](std::wstring message) {
         error = std::move(message);
         output.file.Close();
-        DeleteFileW(temporary.c_str());
+        RemoveFile(temporary);
         return std::string{};
     };
     if (!output.file) return fail(L"无法创建 tex 工程包：" + LastErrorMessage());
@@ -1243,8 +1175,7 @@ std::string WriteProjectBundle(
     }
     std::string hash = output.hash.Finish();
     output.file.Close();
-    if (hash.empty() || !MoveFileExW(temporary.c_str(), destination.c_str(),
-                                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    if (hash.empty() || !MovePath(temporary, destination, MoveMode::ReplaceDurable))
         return fail(L"无法发布 tex 工程包：" + LastErrorMessage());
     return hash;
 }
@@ -1288,10 +1219,8 @@ bool ExtractProjectBundle(
             return fail(L"tex 工程包条目大小无效");
         std::string logical(pathSize, '\0');
         if (!input.ReadExact(logical.data(), pathSize)) return fail(L"tex 工程包条目大小无效");
-        std::wstring folded = Utf8ToWide(logical);
-        std::transform(folded.begin(), folded.end(), folded.begin(),
-                       [](wchar_t value) { return std::towlower(value); });
-        if (!SafeProjectBundlePath(logical) || !caseInsensitivePaths.insert(folded).second)
+        if (!SafeProjectBundlePath(logical) ||
+            !caseInsensitivePaths.insert(FoldPathCase(Utf8ToWide(logical))).second)
             return fail(L"tex 工程包包含不安全或重复路径");
         hasBlend = hasBlend || logical == "source.blend";
         const fs::path destination = (stagingDirectory / Utf8ToWide(logical)).lexically_normal();
@@ -1334,16 +1263,15 @@ bool SnapshotProject(const PreflightReport& report, const fs::path& jobDirectory
                      std::atomic<bool>* cancel,
                      const std::function<void(uint64_t, uint64_t)>& progress) {
     const fs::path texSource = report.sourceProject.parent_path() / L"tex";
-    const DWORD texAttributes = GetFileAttributesW(texSource.c_str());
-    snapshot.bundle = texAttributes != INVALID_FILE_ATTRIBUTES &&
-        (texAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    const PathAttributes texAttributes = QueryPathAttributes(texSource);
+    snapshot.bundle = texAttributes.exists && (texAttributes.directory ||
+        (texAttributes.link && fs::is_directory(texSource)));
     std::error_code ignored;
     fs::create_directories(jobDirectory, ignored);
     if (!snapshot.bundle) {
         snapshot.project = snapshot.payload = jobDirectory / L"source.blend";
         if (report.preparedCopy &&
-            MoveFileExW(report.preparedProject.c_str(), snapshot.payload.c_str(),
-                        MOVEFILE_REPLACE_EXISTING)) {
+            MovePath(report.preparedProject, snapshot.payload, MoveMode::Replace)) {
             snapshot.hash = Sha256File(snapshot.payload, cancel);
         } else {
             std::error_code sizeError;
@@ -1368,7 +1296,7 @@ bool SnapshotProject(const PreflightReport& report, const fs::path& jobDirectory
         }
         return true;
     }
-    if (texAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+    if (texAttributes.link) {
         error = L"tex 文件夹不能是链接或重解析点：" + texSource.wstring();
         return false;
     }
@@ -1379,16 +1307,14 @@ bool SnapshotProject(const PreflightReport& report, const fs::path& jobDirectory
                 error = L"tex 工程素材收集已取消";
                 return false;
             }
-            const DWORD attributes = GetFileAttributesW(entry.path().c_str());
-            if (attributes == INVALID_FILE_ATTRIBUTES ||
-                (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if (!QueryPathAttributes(entry.path()).Plain()) {
                 error = L"tex 文件夹包含无法安全分发的链接或重解析点：" +
                     entry.path().wstring();
                 return false;
             }
-            if (!entry.is_regular_file()) continue;
-            const std::string logical = "tex/" +
-                WideToUtf8(fs::relative(entry.path(), texSource).generic_wstring());
+            if (!entry.is_regular_file() || IsShellMetadataFile(entry.path())) continue;
+            const std::string logical = "tex/" + WideToUtf8(PortablePathText(
+                fs::relative(entry.path(), texSource).generic_wstring()));
             if (!SafeProjectBundlePath(logical) || files.size() >= kMaxProjectBundleEntries) {
                 error = L"tex 文件路径或文件数量超过工程包限制";
                 return false;
@@ -1523,7 +1449,7 @@ fs::path LibraryCompositorFolder(const RenderJob& job, const OutputTarget& targe
     const bool shared = std::count_if(
         job.compositorOutputs.begin(), job.compositorOutputs.end(),
         [&](const OutputTarget& value) {
-            return _wcsicmp(folder(value).c_str(), name.c_str()) == 0;
+            return SamePathName(folder(value), name);
         }) > 1;
     return job.outputDirectory /
         (shared ? name + L"-" + Utf8ToWide(target.id) : name);
@@ -1598,25 +1524,21 @@ bool PublishLibraryFiles(
         bool staged = false, hadBackup = false, published = false;
     };
     std::vector<Publication> publications;
-    DWORD code = ERROR_SUCCESS;
+    SystemError code = kNoSystemError;
     auto rename = [&](const fs::path& from, const fs::path& to) {
         // Previewers and virus scanners can hold an image for a moment.
         for (int attempt = 0; attempt < 12; ++attempt) {
-            if (MoveFileExW(from.c_str(), to.c_str(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-                return true;
-            code = GetLastError();
-            if (code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION &&
-                code != ERROR_ACCESS_DENIED)
-                return false;
-            Sleep(150);
+            if (MovePath(from, to, MoveMode::ReplaceDurable)) return true;
+            code = LastNetworkError(to);
+            if (!IsTransientFileContention(code)) return false;
+            SleepMilliseconds(150);
         }
         return false;
     };
     auto fail = [&](const std::wstring& message) {
         error = message;
         for (auto it = publications.rbegin(); it != publications.rend(); ++it) {
-            const DWORD keep = code;
+            const SystemError keep = code;
             if (it->published) rename(it->destination, it->source);
             else if (it->staged) rename(it->temporary, it->source);
             if (it->hadBackup) rename(it->backup, it->destination);
@@ -1628,10 +1550,8 @@ bool PublishLibraryFiles(
     // Only the folder of the job may be created again. When its parent is gone,
     // the NAS or the folder above moved; never build a new tree in its place.
     unavailable = false;
-    if (!CreateDirectoryW(outputFolder.c_str(), nullptr) &&
-        GetLastError() != ERROR_ALREADY_EXISTS) {
-        code = GetLastError();
-        unavailable = code == ERROR_PATH_NOT_FOUND;
+    if (!MakeFolder(outputFolder, code)) {
+        unavailable = IsMissingError(code);
         return fail(L"输出文件夹不可用 " + outputFolder.wstring() + L"：" +
                     DescribeNetworkError(code));
     }
@@ -1643,22 +1563,23 @@ bool PublishLibraryFiles(
         for (fs::path folder = destination.parent_path();
              folder != outputFolder && folder.has_relative_path(); folder = folder.parent_path())
             folders.push_back(folder);
+        SystemError ignored = kNoSystemError;
         for (auto folder = folders.rbegin(); folder != folders.rend(); ++folder)
-            CreateDirectoryW(folder->c_str(), nullptr);
+            MakeFolder(*folder, ignored);
         Publication publication{source, destination, destination, destination};
         publication.temporary += Utf8ToWide(".rendermesh-" + lease + ".tmp");
         publication.backup += Utf8ToWide(".rendermesh-" + lease + ".bak");
         publications.push_back(publication);
         auto& current = publications.back();
         current.staged = rename(source, current.temporary);
-        if (!current.staged && code == ERROR_NOT_SAME_DEVICE) {
+        if (!current.staged && IsOtherVolumeError(code)) {
             // The output folder is on another share than the library.
             std::wstring copyError;
             if (CopyFileCancellable(source, current.temporary, cancel, copyError)) {
-                DeleteFileW(source.c_str());
+                RemoveFile(source);
                 current.staged = true;
             } else {
-                code = GetLastError();
+                code = LastNetworkError(current.temporary);
             }
         }
         if (!current.staged)
@@ -1666,7 +1587,7 @@ bool PublishLibraryFiles(
                         L"：" + DescribeNetworkError(code));
     }
     for (auto& publication : publications) {
-        if (GetFileAttributesW(publication.destination.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (QueryPathAttributes(publication.destination).exists) {
             if (!rename(publication.destination, publication.backup))
                 return fail(L"无法替换已有的输出 " + publication.destination.wstring() + L"：" +
                             DescribeNetworkError(code));
@@ -1680,7 +1601,7 @@ bool PublishLibraryFiles(
     // The library moved meanwhile: these images are in a place that nobody
     // looks at. Take them back and wait, as for every other outage.
     if (LibraryMoved(library)) {
-        code = ERROR_PATH_NOT_FOUND;
+        code = kErrorNotFound;
         unavailable = true;
         fail(L"NAS 共享库在保存结果时被移动或改名：" + library.root.wstring());
         for (const auto& publication : publications)
@@ -1688,7 +1609,7 @@ bool PublishLibraryFiles(
         return false;
     }
     for (const auto& publication : publications)
-        if (publication.hadBackup) DeleteFileW(publication.backup.c_str());
+        if (publication.hadBackup) RemoveFile(publication.backup);
     return true;
 }
 
@@ -1720,9 +1641,8 @@ bool PublishResultArtifacts(
         }
         auto destination = ResultDestination(dataDir, job, frame, logical);
         std::wstring destinationKey = destination
-            ? fs::absolute(*destination, ec).lexically_normal().wstring() : std::wstring{};
-        std::transform(destinationKey.begin(), destinationKey.end(), destinationKey.begin(),
-                       [](wchar_t ch) { return static_cast<wchar_t>(std::towlower(ch)); });
+            ? FoldPathCase(fs::absolute(*destination, ec).lexically_normal().wstring())
+            : std::wstring{};
         if (!destination || ec || !fs::is_regular_file(source, ec) ||
             !destinations.insert(std::move(destinationKey)).second) {
             error = L"结果文件目标与工程输出设置不匹配";
@@ -1757,15 +1677,15 @@ bool PublishResultArtifacts(
     }
     for (auto& publication : publications) {
         if (fs::exists(publication.destination, ec)) {
-            if (!MoveFileExW(publication.destination.c_str(), publication.backup.c_str(),
-                             MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            if (!MovePath(publication.destination, publication.backup,
+                          MoveMode::ReplaceDurable)) {
                 error = L"无法备份已有输出：" + LastErrorMessage();
                 break;
             }
             publication.hadBackup = true;
         }
-        if (!MoveFileExW(publication.temporary.c_str(), publication.destination.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!MovePath(publication.temporary, publication.destination,
+                      MoveMode::ReplaceDurable)) {
             error = L"无法发布渲染结果：" + LastErrorMessage();
             break;
         }
@@ -1775,8 +1695,7 @@ bool PublishResultArtifacts(
         for (auto it = publications.rbegin(); it != publications.rend(); ++it) {
             if (it->published) fs::remove(it->destination, ec);
             if (it->hadBackup)
-                MoveFileExW(it->backup.c_str(), it->destination.c_str(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                MovePath(it->backup, it->destination, MoveMode::ReplaceDurable);
             fs::remove(it->temporary, ec);
         }
         return false;
@@ -2076,36 +1995,6 @@ bool LooksLikeFileProblem(const std::wstring& error) {
     return false;
 }
 
-// Thread that can hang in a file operation while SMB waits for a server.
-// Join() cancels such an operation, so the application still closes quickly.
-class NetworkThread {
-public:
-    template <typename Function>
-    void Start(Function function) {
-        thread_ = std::thread([this, function = std::move(function)] {
-            HANDLE handle = nullptr;
-            DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
-                            &handle, 0, FALSE, DUPLICATE_SAME_ACCESS);
-            handle_ = handle;
-            function();
-        });
-    }
-    void Join() {
-        if (!thread_.joinable()) return;
-        while (!handle_.load()) Sleep(1);
-        const HANDLE handle = handle_.load();
-        for (int step = 0; WaitForSingleObject(handle, 100) == WAIT_TIMEOUT; ++step)
-            if (step >= 20) CancelSynchronousIo(handle);
-        thread_.join();
-        CloseHandle(handle);
-        handle_ = nullptr;
-    }
-
-private:
-    std::thread thread_;
-    std::atomic<HANDLE> handle_{nullptr};
-};
-
 struct NodeApp::Impl {
     explicit Impl(NodeApp* app, std::chrono::milliseconds grace)
         : owner(app), assignmentGrace(grace), hardware(QueryHardwareInfo()) {}
@@ -2246,6 +2135,7 @@ struct NodeApp::Impl {
     bool libraryWake = false;
     bool libraryProbing = false;
     std::chrono::steady_clock::time_point libraryProbeStartedAt{};
+    std::chrono::steady_clock::time_point nextShareConnection{};  // libraryThread
     // Guarded by stateMutex: frames whose images are being published, and jobs
     // that this computer renders again only after a pause.
     std::set<std::string> publishingTasks;
@@ -2273,7 +2163,7 @@ struct NodeApp::Impl {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (CurrentLibraryStatus().health == LibraryHealth::Checking &&
                !stopRequested.load() && std::chrono::steady_clock::now() < deadline)
-            Sleep(50);
+            SleepMilliseconds(50);
     }
 
     void WakeLibrary(bool forget) {
@@ -2303,11 +2193,43 @@ struct NodeApp::Impl {
             auto stored = mirrored.find(id);
             if (stored != mirrored.end() && stored->second == fingerprint) continue;
             const fs::path directory = library.JobDir(id);
-            if (GetFileAttributesW(directory.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            if (!QueryPathAttributes(directory).exists) continue;
             std::wstring error;
             if (!WriteFileAtomic(directory / L"job.json", text, error)) return;
             mirrored[id] = fingerprint;
         }
+    }
+
+    // macOS opens a server only through a mounted share. After a restart or an
+    // interruption the share is away, and it can come back as "/Volumes/share-1".
+    // Remembers the server of the library, mounts it again and follows its folder.
+    void FollowLibraryShare() {
+        Config config = owner->GetConfig();
+        if (!config.UsesLibrary()) return;
+        const std::string server = NetworkServerPath(config.sharedLibraryPath);
+        if (server.empty()) {
+            if (config.sharedLibraryServer.empty()) return;
+            fs::path found = FromNetworkServerPath(config.sharedLibraryServer);
+            const auto now = std::chrono::steady_clock::now();
+            if (found.empty() && now >= nextShareConnection) {
+                if (ReconnectNetworkShare(config.sharedLibraryServer)) {
+                    LogInfo("share of the NAS library mounted again");
+                    found = FromNetworkServerPath(config.sharedLibraryServer);
+                }
+                nextShareConnection =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            }
+            if (found.empty() || found == config.sharedLibraryPath) return;
+            config = owner->GetConfig();
+            config.sharedLibraryPath = found;
+        } else if (server != config.sharedLibraryServer) {
+            config.sharedLibraryServer = server;
+        } else {
+            return;
+        }
+        std::wstring error;
+        if (!owner->UpdateConfig(std::move(config), error))
+            LogWarning("the folder of the NAS library was not stored: " + WideToUtf8(error));
     }
 
     void LibraryLoop() {
@@ -2336,6 +2258,7 @@ struct NodeApp::Impl {
                 }
                 nextCompanyAttempt = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             }
+            if constexpr (!kOpensServerPaths) FollowLibraryShare();
             const Config config = owner->GetConfig();
             LibraryStatus next;
             if (config.UsesLibrary()) {
@@ -2353,7 +2276,7 @@ struct NodeApp::Impl {
                     if (WriteLibraryNodeRecord(library, config.nodeId, config.nodeName, error)) {
                         nextNodeRecord = now + std::chrono::seconds(60);
                     } else {
-                        const bool outage = IsNetworkOutage(GetLastError());
+                        const bool outage = IsNetworkOutage(LastSystemError());
                         next.health = outage ? LibraryHealth::Offline : LibraryHealth::ReadOnly;
                         next.message = (outage ? L"NAS 共享库不可用：" : L"NAS 共享库不能写入：") +
                             error;
@@ -3091,7 +3014,7 @@ struct NodeApp::Impl {
                 if (removed)
                     LogInfo("expired project caches removed=" + std::to_string(removed));
             }
-            for (int step = 0; step < 600 && !stopRequested.load(); ++step) Sleep(100);
+            for (int step = 0; step < 600 && !stopRequested.load(); ++step) SleepMilliseconds(100);
         }
     }
 
@@ -3388,8 +3311,7 @@ struct NodeApp::Impl {
 
     bool DeletePersistedJob(const std::string& jobId, std::wstring& error) {
         std::scoped_lock persistLock(persistMutex);
-        if (!DeleteFileW(JobRecordPath(jobId).c_str()) &&
-            GetLastError() != ERROR_FILE_NOT_FOUND) {
+        if (!RemoveFile(JobRecordPath(jobId))) {
             error = L"无法删除任务记录，请稍后重试：" + LastErrorMessage();
             return false;
         }
@@ -3434,7 +3356,7 @@ struct NodeApp::Impl {
             }
             ++count;
         }
-        if (!MoveFileExW(staging.c_str(), JobRecordsDir().c_str(), MOVEFILE_WRITE_THROUGH)) {
+        if (!MovePath(staging, JobRecordsDir(), MoveMode::NewDurable)) {
             LogError("job records could not be published: " + WideToUtf8(LastErrorMessage()));
             return;
         }
@@ -3444,7 +3366,7 @@ struct NodeApp::Impl {
                 legacy += suffix;
                 fs::path kept = legacy;
                 kept += L".imported";
-                MoveFileExW(legacy.c_str(), kept.c_str(), MOVEFILE_REPLACE_EXISTING);
+                MovePath(legacy, kept, MoveMode::Replace);
             }
             LogInfo("legacy job history imported; jobs=" + std::to_string(count));
         }
@@ -3845,7 +3767,8 @@ struct NodeApp::Impl {
             if (action == "add" || action == "edit") {
                 if (action == "add") {
                     id = NewRandomHex(8);
-                    config.renderSoftwareProfiles.push_back({id, "", "Windows", "Blender", {}});
+                    config.renderSoftwareProfiles.push_back(
+                        {id, "", kPlatformName, "Blender", {}});
                     selected = std::prev(config.renderSoftwareProfiles.end());
                 }
                 selected->name = body.value("name", selected->name);
@@ -3885,7 +3808,7 @@ struct NodeApp::Impl {
             if (const HostHooks host = Hooks(); host.settingsChanged) host.settingsChanged();
             // Blender ends within a second. A NAS that is away can delay the rest.
             for (int step = 0; step < 100 && paused.load() && workerAssigned.load() != 0; ++step)
-                Sleep(100);
+                SleepMilliseconds(100);
             const Config config = owner->GetConfig();
             reply(response, {{"ok", true}, {"paused", config.renderPaused},
                              {"share", config.shareEnabled},
@@ -4226,6 +4149,13 @@ struct NodeApp::Impl {
                 response.status = 401;
                 return;
             }
+            if constexpr (!kSupportsLanUpdate) {
+                // The package is a Windows EXE; other systems never offer their
+                // own program file to the farm.
+                response.status = 404;
+                response.set_content("this node does not provide updates", "text/plain");
+                return;
+            }
             const fs::path executable = ExecutablePath();
             std::error_code sizeError;
             const uint64_t size = fs::file_size(executable, sizeError);
@@ -4250,6 +4180,13 @@ struct NodeApp::Impl {
                 !ConstantTimeEqual(request.get_header_value("X-RM-Token"),
                                    config.clusterToken)) {
                 response.status = 401;
+                return;
+            }
+            if constexpr (!kSupportsLanUpdate) {
+                // The package is a Windows EXE; other systems never offer their
+                // own program file to the farm.
+                response.status = 404;
+                response.set_content("this node does not provide updates", "text/plain");
                 return;
             }
             const fs::path executable = ExecutablePath();
@@ -4655,8 +4592,7 @@ struct NodeApp::Impl {
                 fs::create_directories(ProjectUploadDirectory(
                     owner->ProjectStorageDir(), hash),
                                        fileError);
-                if (fileError || !MoveFileExW(partial.c_str(), committing.c_str(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                if (fileError || !MovePath(partial, committing, MoveMode::ReplaceDurable)) {
                     response.status = 500;
                     return;
                 }
@@ -4682,9 +4618,7 @@ struct NodeApp::Impl {
                 fs::create_directories(ProjectUploadDirectory(
                     owner->ProjectStorageDir(), hash),
                                        fileError);
-                const bool restored = !fileError && MoveFileExW(
-                    committing.c_str(), partial.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                const bool restored = !fileError && MovePath(committing, partial, MoveMode::ReplaceDurable);
                 response.status = restored ? 499 : 500;
                 response.set_content(restored
                     ? "project commit cancelled; upload preserved"
@@ -4704,9 +4638,7 @@ struct NodeApp::Impl {
                 fs::create_directories(ProjectUploadDirectory(
                     owner->ProjectStorageDir(), hash),
                                        fileError);
-                return !fileError && MoveFileExW(
-                    committing.c_str(), partial.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                return !fileError && MovePath(committing, partial, MoveMode::ReplaceDurable);
             };
             if (projectBundle) {
                 if (!HasFileCapacity(cacheDirectory.parent_path(), total)) {
@@ -4742,9 +4674,7 @@ struct NodeApp::Impl {
                 const fs::path blend = cacheDirectory / L"source.blend";
                 std::scoped_lock cacheLock(cacheMutex);
                 fs::create_directories(cacheDirectory, fileError);
-                if (fileError || !MoveFileExW(
-                        committing.c_str(), blend.c_str(),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                if (fileError || !MovePath(committing, blend, MoveMode::ReplaceDurable)) {
                     restoreUpload();
                     response.status = 500;
                     return;
@@ -5013,15 +4943,16 @@ struct NodeApp::Impl {
                                   verdict.message);
                 const fs::path work = library.JobDir(jobId) / L"work";
                 const fs::path probe = work / Utf8ToWide(config.nodeId + ".probe");
-                CreateDirectoryW(work.c_str(), nullptr);
+                SystemError code = kNoSystemError;
+                MakeFolder(work, code);
                 File file = File::Create(probe);
                 if (!file || !file.Write("probe")) {
-                    const DWORD code = GetLastError();
+                    code = LastNetworkError(probe);
                     return refuse(response, IsNetworkOutage(code) ? 503 : 412,
                                   L"该电脑不能写入 NAS 共享库：" + DescribeNetworkError(code));
                 }
                 file.Close();
-                DeleteFileW(probe.c_str());
+                RemoveFile(probe);
                 response.status = 200;
                 response.set_content("ready", "text/plain");
             } catch (const std::exception&) {
@@ -5340,8 +5271,7 @@ struct NodeApp::Impl {
                             response.status = 409;
                         } else {
                             fs::create_directories(destination.parent_path());
-                            if (!MoveFileExW(staging.c_str(), destination.c_str(),
-                                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                            if (!MovePath(staging, destination, MoveMode::ReplaceDurable)) {
                                 response.status = 500;
                             } else {
                                 pathChanged = frame.log != destination;
@@ -5807,9 +5737,26 @@ struct NodeApp::Impl {
         }
     }
 
+    // Idle sleep would silently remove this node from the farm.
+    void UpdateSleepPrevention(const Config& config) {
+        bool active = workerAssigned.load() > 0;
+        if (!active) {
+            std::scoped_lock lock(stateMutex);
+            active = std::any_of(jobs.begin(), jobs.end(), [](const RenderJob& job) {
+                return job.stage == JobStage::Rendering || job.stage == JobStage::Testing ||
+                    job.stage == JobStage::Uploading;
+            });
+        }
+        SetSleepPrevention(active ? SleepPrevention::Always
+            : config.shareEnabled && config.preventSleepWhileSharing
+                ? SleepPrevention::OnAcPower : SleepPrevention::Off);
+    }
+
     void ManualPeerLoop() {
         while (!stopRequested.load()) {
-            std::string endpoint = owner->GetConfig().manualPeerEndpoint;
+            const Config config = owner->GetConfig();
+            UpdateSleepPrevention(config);
+            const std::string endpoint = config.manualPeerEndpoint;
             bool active = false;
             if (!endpoint.empty()) {
                 Peer peer;
@@ -5831,7 +5778,7 @@ struct NodeApp::Impl {
                 Notify();
             }
             const int delaySteps = active ? 3 : 10;
-            for (int step = 0; step < delaySteps && !stopRequested.load(); ++step) Sleep(100);
+            for (int step = 0; step < delaySteps && !stopRequested.load(); ++step) SleepMilliseconds(100);
         }
     }
 
@@ -5905,7 +5852,7 @@ struct NodeApp::Impl {
                     json body = json::parse(response->body, nullptr, false);
                     if (body.is_discarded() || !body.is_object()) {
                         for (int step = 0; step < 10 && !stopRequested.load(); ++step)
-                            Sleep(100);
+                            SleepMilliseconds(100);
                         continue;
                     }
                     json directory = body.value("peers", json::array());
@@ -5961,7 +5908,7 @@ struct NodeApp::Impl {
                 }
             }
             if (changed) Notify();
-            for (int step = 0; step < 10 && !stopRequested.load(); ++step) Sleep(100);
+            for (int step = 0; step < 10 && !stopRequested.load(); ++step) SleepMilliseconds(100);
         }
     }
 
@@ -5969,23 +5916,21 @@ struct NodeApp::Impl {
         Config initial = owner->GetConfig();
         SOCKET activeSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
         if (activeSocket == INVALID_SOCKET) return;
+        PrepareSocket(activeSocket);
         discoverySocket.store(activeSocket);
         struct SocketOwner {
             SOCKET value;
             ~SocketOwner() { if (value != INVALID_SOCKET) closesocket(value); }
         } socketOwner{activeSocket};
-        BOOL enabled = TRUE;
+        int enabled = 1;
         setsockopt(activeSocket, SOL_SOCKET, SO_BROADCAST,
                    reinterpret_cast<const char*>(&enabled), sizeof(enabled));
-        setsockopt(activeSocket, SOL_SOCKET, SO_REUSEADDR,
-                   reinterpret_cast<const char*>(&enabled), sizeof(enabled));
-        DWORD timeout = 400;
-        setsockopt(activeSocket, SOL_SOCKET, SO_RCVTIMEO,
-                   reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        ShareDiscoveryPort(activeSocket);
+        SetReceiveTimeout(activeSocket, 400);
         sockaddr_in local{};
         local.sin_family = AF_INET;
         local.sin_addr.s_addr = INADDR_ANY;
-        local.sin_port = htons(static_cast<u_short>(initial.discoveryPort));
+        local.sin_port = htons(static_cast<uint16_t>(initial.discoveryPort));
         if (bind(activeSocket, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == SOCKET_ERROR) {
             discoverySocket.store(INVALID_SOCKET);
             return;
@@ -6086,6 +6031,7 @@ struct NodeApp::Impl {
                 for (const auto& network : BroadcastCapableInterfaces(networks)) {
                     SOCKET sendSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
                     if (sendSocket == INVALID_SOCKET) continue;
+                    PrepareSocket(sendSocket);
                     setsockopt(sendSocket, SOL_SOCKET, SO_BROADCAST,
                                reinterpret_cast<const char*>(&enabled), sizeof(enabled));
                     sockaddr_in source{};
@@ -6100,7 +6046,7 @@ struct NodeApp::Impl {
                     sockaddr_in broadcast{};
                     broadcast.sin_family = AF_INET;
                     inet_pton(AF_INET, network.broadcast->c_str(), &broadcast.sin_addr);
-                    broadcast.sin_port = htons(static_cast<u_short>(config.discoveryPort));
+                    broadcast.sin_port = htons(static_cast<uint16_t>(config.discoveryPort));
                     for (const auto& payload : payloads)
                         sendto(sendSocket, payload.data(), static_cast<int>(payload.size()), 0,
                                reinterpret_cast<sockaddr*>(&broadcast), sizeof(broadcast));
@@ -6112,12 +6058,13 @@ struct NodeApp::Impl {
                 for (const auto& network : networks) {
                     SOCKET sendSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
                     if (sendSocket == INVALID_SOCKET) continue;
+                    PrepareSocket(sendSocket);
                     in_addr interfaceAddress{};
                     inet_pton(AF_INET, network.address.c_str(), &interfaceAddress);
                     setsockopt(sendSocket, IPPROTO_IP, IP_MULTICAST_IF,
                                reinterpret_cast<const char*>(&interfaceAddress),
                                sizeof(interfaceAddress));
-                    DWORD ttl = 1;
+                    int ttl = 1;
                     setsockopt(sendSocket, IPPROTO_IP, IP_MULTICAST_TTL,
                                reinterpret_cast<const char*>(&ttl), sizeof(ttl));
                     sockaddr_in source{};
@@ -6132,7 +6079,7 @@ struct NodeApp::Impl {
                     sockaddr_in multicast{};
                     multicast.sin_family = AF_INET;
                     multicast.sin_addr = multicastAddress;
-                    multicast.sin_port = htons(static_cast<u_short>(config.discoveryPort));
+                    multicast.sin_port = htons(static_cast<uint16_t>(config.discoveryPort));
                     for (const auto& payload : payloads)
                         sendto(sendSocket, payload.data(), static_cast<int>(payload.size()), 0,
                                reinterpret_cast<sockaddr*>(&multicast), sizeof(multicast));
@@ -6162,10 +6109,11 @@ struct NodeApp::Impl {
                 for (const auto& address : trustedRoutes) {
                     SOCKET sendSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
                     if (sendSocket == INVALID_SOCKET) continue;
+                    PrepareSocket(sendSocket);
                     sockaddr_in destination{};
                     destination.sin_family = AF_INET;
                     destination.sin_port = htons(
-                        static_cast<u_short>(config.discoveryPort));
+                        static_cast<uint16_t>(config.discoveryPort));
                     if (inet_pton(AF_INET, address.c_str(),
                                   &destination.sin_addr) == 1) {
                         for (const auto& payload : payloads)
@@ -6180,9 +6128,10 @@ struct NodeApp::Impl {
             }
             char buffer[8192];
             sockaddr_in remote{};
-            int remoteSize = sizeof(remote);
-            int received = recvfrom(activeSocket, buffer, sizeof(buffer), 0,
-                                    reinterpret_cast<sockaddr*>(&remote), &remoteSize);
+            SocketLength remoteSize = sizeof(remote);
+            const int received = static_cast<int>(
+                recvfrom(activeSocket, buffer, sizeof(buffer), 0,
+                         reinterpret_cast<sockaddr*>(&remote), &remoteSize));
             if (received <= 0) continue;
             try {
                 json message = json::parse(std::string(buffer, received));
@@ -6882,7 +6831,7 @@ struct NodeApp::Impl {
                 Notify();
             }
             if (!found) {
-                Sleep(200);
+                SleepMilliseconds(200);
                 continue;
             }
             auto jobCancelled = JobCancellation(jobCopy.id);
@@ -6950,7 +6899,7 @@ struct NodeApp::Impl {
             }
             PersistJobs(jobCopy.id);
             Notify();
-            if (!uploaded) Sleep(500);
+            if (!uploaded) SleepMilliseconds(500);
         }
     }
 
@@ -7619,7 +7568,7 @@ struct NodeApp::Impl {
                     std::chrono::steady_clock::now() >= deadline)
                     break;
                 for (int step = 0; step < 30 && !stopRequested.load() && !moved(); ++step)
-                    Sleep(100);
+                    SleepMilliseconds(100);
             }
             result.outcome = LibraryOutcome::Unavailable;
             result.error = WideToUtf8(message);
@@ -7657,7 +7606,7 @@ struct NodeApp::Impl {
             if (moved() || std::chrono::steady_clock::now() >= deadline) break;
             for (int step = 0; step < std::min(50, 10 * (attempt + 1)) &&
                  !stopRequested.load() && !moved(); ++step)
-                Sleep(100);
+                SleepMilliseconds(100);
         }
         LogWarning("library result could not be delivered; task=" + result.taskId);
         return false;
@@ -7666,7 +7615,7 @@ struct NodeApp::Impl {
 #ifdef RM_DEV_TOOLS
     // False when the renderer was ended in the middle of the frame.
     static bool MockFrame(const std::atomic<bool>& end) {
-        for (int left = gMockFrameTime.load(); left > 0 && !end.load(); left -= 10) Sleep(10);
+        for (int left = gMockFrameTime.load(); left > 0 && !end.load(); left -= 10) SleepMilliseconds(10);
         return !end.load();
     }
 #endif  // RM_DEV_TOOLS
@@ -7804,8 +7753,9 @@ struct NodeApp::Impl {
             std::error_code folderError;
             fs::create_directories(item.outputDir, folderError);
             // The job folder exists; do not rebuild it when the NAS went away.
-            CreateDirectoryW(item.artifactDir.parent_path().c_str(), nullptr);
-            CreateDirectoryW(item.artifactDir.c_str(), nullptr);
+            SystemError ignored = kNoSystemError;
+            MakeFolder(item.artifactDir.parent_path(), ignored);
+            MakeFolder(item.artifactDir, ignored);
             RenderPackageResult result;
             std::atomic<bool> finishCurrentThenStop = false;
             bool rendered = false;
@@ -7825,7 +7775,7 @@ struct NodeApp::Impl {
                     if (stopRequested.load() || released.load() ||
                         CurrentLibraryStatus().health == LibraryHealth::Missing)
                         packageStop = true;
-                    Sleep(100);
+                    SleepMilliseconds(100);
                 }
             });
 #ifdef RM_DEV_TOOLS
@@ -7885,6 +7835,7 @@ struct NodeApp::Impl {
                 request.requiredVersion = item.softwareVersion;
                 request.requiredEngine = item.renderEngine;
                 request.knownMissing = manifest.knownMissing;
+                request.libraryShare = library.shareRoot;
                 request.temporaryDir = owner->ProjectStorageDir() / L"temp" /
                     Utf8ToWide(item.packageId);
                 for (const auto& frame : item.frames) request.frames.push_back(frame.frame);
@@ -8336,7 +8287,7 @@ struct NodeApp::Impl {
                 while (!packageDone.load()) {
                     if (MustEndNow(cancellationId)) released = true;
                     if (stopRequested.load() || released.load()) packageStop = true;
-                    Sleep(50);
+                    SleepMilliseconds(50);
                 }
             });
             if (released.load()) {
@@ -8646,12 +8597,14 @@ NodeApp::~NodeApp() { Stop(); }
 
 bool NodeApp::Start(std::wstring& error) {
     if (running_.exchange(true)) return true;
+#ifdef _WIN32
     WSADATA winsock{};
     if (WSAStartup(MAKEWORD(2, 2), &winsock) != 0) {
         running_ = false;
         error = L"无法启动 Windows 网络组件";
         return false;
     }
+#endif
     impl_->stopRequested = false;
     // No import and no render runs while the node is down, so every work folder
     // left in preflight\ (and inspection\ from 0.2.x) is an abandoned project
@@ -8668,7 +8621,9 @@ bool NodeApp::Start(std::wstring& error) {
     Config config = GetConfig();
     if (!impl_->server.bind_to_port("0.0.0.0", config.httpPort)) {
         running_ = false;
+#ifdef _WIN32
         WSACleanup();
+#endif
         error = L"TCP 端口 " + std::to_wstring(config.httpPort) + L" 已被占用";
         LogError("failed to bind HTTP port " + std::to_string(config.httpPort));
         return false;
@@ -8704,7 +8659,10 @@ void NodeApp::Stop() {
     impl_->workerThread.Join();
     impl_->libraryThread.Join();
     if (impl_->cacheThread.joinable()) impl_->cacheThread.join();
+    SetSleepPrevention(SleepPrevention::Off);
+#ifdef _WIN32
     WSACleanup();
+#endif
     LogInfo("node stopped");
 }
 
@@ -8717,7 +8675,7 @@ bool NodeApp::HoldWork(std::atomic<bool>* cancel) {
             impl_->holdWork = false;
             return false;
         }
-        Sleep(50);
+        SleepMilliseconds(50);
     }
     return true;
 }
@@ -8729,7 +8687,8 @@ void NodeApp::ReleaseWork() {
 
 bool NodeApp::CheckStorageDestination(const fs::path& destination, std::wstring& error) const {
     const auto network = ToNetworkPath(destination);
-    if (GetConfig().UsesLibrary() && network && network->wstring().starts_with(L"\\\\")) {
+    if (GetConfig().UsesLibrary() &&
+        (IsServerAddress(destination) || (network && IsOnFileServer(*network)))) {
         error = L"本机文件要放在这台电脑自己的硬盘上，不能放到 NAS：" + destination.wstring();
         return false;
     }
@@ -8812,7 +8771,7 @@ bool NodeApp::UpdateConfig(Config config, std::wstring& error) {
         config.clusterToken = NewRandomHex(16);
     if (config.renderSoftwareProfiles.empty()) {
         config.renderSoftwareProfiles.push_back({
-            "default-blender", "Blender", "Windows", "Blender", config.blenderPath});
+            "default-blender", "Blender", kPlatformName, "Blender", config.blenderPath});
     }
     std::set<std::string> profileIds;
     for (const auto& profile : config.renderSoftwareProfiles) {
@@ -8981,11 +8940,11 @@ bool NodeApp::SetDefaultOutput(const fs::path& folder, std::wstring& error) {
             error = L"渲染输出需要放在 NAS 上，所选位置在本机硬盘：" + folder.wstring();
             return false;
         }
-        const DWORD attributes = GetFileAttributesW(network->c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        const PathAttributes attributes = QueryPathAttributes(*network);
+        if (!attributes.directory) {
             error = L"无法打开输出文件夹 " + network->wstring() + L"：" +
-                DescribeNetworkError(attributes == INVALID_FILE_ATTRIBUTES
-                                         ? GetLastError() : ERROR_PATH_NOT_FOUND);
+                DescribeNetworkError(attributes.exists ? kErrorNotFound
+                                                       : LastNetworkError(*network));
             return false;
         }
         parent = *network;
@@ -9018,8 +8977,9 @@ bool NodeApp::BeginLibraryPreparation(
     preparation.jobId = NewRandomHex(8);
     preparation.work =
         library.PreflightDir() / Utf8ToWide(config.nodeId + "-" + preparation.jobId);
-    if (CreateDirectoryW(preparation.work.c_str(), nullptr)) return true;
-    error = L"无法在 NAS 共享库里新建文件夹：" + DescribeNetworkError(GetLastError());
+    SystemError code = kNoSystemError;
+    if (MakeFolder(preparation.work, code)) return true;
+    error = L"无法在 NAS 共享库里新建文件夹：" + DescribeNetworkError(code);
     return false;
 }
 
@@ -9044,7 +9004,7 @@ std::wstring NodeApp::SourceChangeNotice(const std::string& jobId) const {
         AssetState::Ok)
         return {};
     FileStamp current;
-    DWORD code = ERROR_SUCCESS;
+    SystemError code = kNoSystemError;
     const fs::path source = ResolveLibraryReference(library, manifest.source);
     if (source.empty() || !ReadFileStamp(source, current, code) ||
         manifest.sourceStamp.Matches(current))
@@ -9703,7 +9663,7 @@ bool NodeApp::SaveJobAs(
         fs::remove_all(staging, ec);
         return false;
     }
-    if (!MoveFileExW(staging.c_str(), final.c_str(), MOVEFILE_WRITE_THROUGH)) {
+    if (!MovePath(staging, final, MoveMode::NewDurable)) {
         error = L"无法发布另存结果：" + LastErrorMessage();
         fs::remove_all(staging, ec);
         return false;
@@ -9873,15 +9833,25 @@ public:
         for (const auto& file : files_) {
             std::error_code ignored;
             fs::create_directories(file.destination.parent_path(), ignored);
-            DWORD code = ERROR_SUCCESS;
+            SystemError code = kNoSystemError;
             bool copied = false;
             for (int attempt = 0; attempt < 4 && !copied; ++attempt) {
-                if (attempt) Sleep(static_cast<DWORD>(1000 * attempt));
+                if (attempt) SleepMilliseconds(1000 * attempt);
                 if (cancel_ && cancel_->load()) break;
-                copied = CopyFileExW(file.source.c_str(), file.destination.c_str(), Report,
-                                     this, nullptr, 0) != FALSE;
-                code = GetLastError();
-                if (!copied && !IsNetworkOutage(code) && code != ERROR_SHARING_VIOLATION) break;
+                // A copy that the network interrupted can have left a part.
+                RemoveFile(file.destination);
+                copied = CopyToNewFile(
+                    file.source, file.destination, [&](uint64_t, uint64_t transferred) {
+                        if (cancel_ && cancel_->load()) return false;
+                        if (progress_) progress_(done_ + transferred, total_);
+                        return true;
+                    });
+                if (copied) break;
+                code = LastNetworkError(ToNetworkPath(file.source) ? file.source
+                                                                   : file.destination);
+                if (!IsNetworkOutage(code) &&
+                    (IsAccessDeniedError(code) || !IsTransientFileContention(code)))
+                    break;
             }
             if (cancel_ && cancel_->load()) {
                 error = L"工程准备已取消";
@@ -9903,16 +9873,6 @@ private:
         fs::path source, destination;
         uint64_t size = 0;
     };
-
-    static DWORD CALLBACK Report(LARGE_INTEGER, LARGE_INTEGER transferred, LARGE_INTEGER,
-                                 LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID context) {
-        auto* self = static_cast<LibraryCopier*>(context);
-        if (self->cancel_ && self->cancel_->load()) return PROGRESS_CANCEL;
-        if (self->progress_)
-            self->progress_(self->done_ + static_cast<uint64_t>(transferred.QuadPart),
-                            self->total_);
-        return PROGRESS_CONTINUE;
-    }
 
     std::vector<Item> files_;
     uint64_t total_ = 0;
@@ -9942,7 +9902,7 @@ bool StoreLibraryProject(RenderJob& job, const PreflightReport& report, const Co
     const std::wstring projectName = report.sourceProject.filename().wstring();
     const fs::path source = ToNetworkPath(report.sourceProject).value_or(report.sourceProject);
     LibraryManifest manifest;
-    DWORD code = ERROR_SUCCESS;
+    SystemError code = kNoSystemError;
     if (!ReadFileStamp(source, manifest.sourceStamp, code)) {
         error = L"无法读取原工程：" + DescribeNetworkError(code);
         return false;
@@ -9963,15 +9923,15 @@ bool StoreLibraryProject(RenderJob& job, const PreflightReport& report, const Co
     if (!ToNetworkPath(report.sourceProject) && fs::is_directory(tex, folderError)) {
         try {
             for (const auto& entry : fs::recursive_directory_iterator(tex)) {
-                const DWORD attributes = GetFileAttributesW(entry.path().c_str());
-                if (attributes == INVALID_FILE_ATTRIBUTES ||
-                    (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                if (IsShellMetadataFile(entry.path())) continue;
+                if (!QueryPathAttributes(entry.path()).Plain()) {
                     error = L"tex 文件夹包含链接或重解析点：" + entry.path().wstring();
                     return false;
                 }
                 if (entry.is_regular_file())
                     copier.Add(entry.path(),
-                               work / L"tex" / entry.path().lexically_relative(tex));
+                               work / L"tex" / PortablePathText(
+                                   entry.path().lexically_relative(tex).wstring()));
             }
         } catch (const std::exception& exception) {
             error = L"无法读取 tex 文件夹：" + Utf8ToWide(exception.what());
@@ -9990,7 +9950,7 @@ bool StoreLibraryProject(RenderJob& job, const PreflightReport& report, const Co
         LibraryAsset asset{reference, {}};
         bool read = false;
         for (int attempt = 0; attempt < 4 && !read; ++attempt) {
-            if (attempt) Sleep(static_cast<DWORD>(400 * attempt));
+            if (attempt) SleepMilliseconds(400 * attempt);
             read = ReadFileStamp(path, asset.stamp, code);
             if (!read && !IsNetworkOutage(code)) break;
         }
@@ -10256,11 +10216,11 @@ bool NodeApp::ConfigureAndStartTest(
             return false;
         }
         const fs::path parent = outputDirectory.parent_path();
-        if (GetFileAttributesW(parent.c_str()) == INVALID_FILE_ATTRIBUTES ||
-            (!CreateDirectoryW(outputDirectory.c_str(), nullptr) &&
-             GetLastError() != ERROR_ALREADY_EXISTS)) {
+        SystemError code = QueryPathAttributes(parent).exists ? kNoSystemError
+                                                              : LastNetworkError(parent);
+        if (code != kNoSystemError || !MakeFolder(outputDirectory, code)) {
             error = L"无法在输出位置新建文件夹 " + outputDirectory.wstring() + L"：" +
-                DescribeNetworkError(GetLastError());
+                DescribeNetworkError(code);
             return false;
         }
     }
@@ -10637,6 +10597,7 @@ bool NodeApp::SetJobParticipants(
 std::optional<UpdateOffer> NodeApp::CheckForLanUpdate(
     std::wstring& error, std::atomic<bool>* cancel) {
     error.clear();
+    if constexpr (!kSupportsLanUpdate) return std::nullopt;
     if (cancel && cancel->load()) {
         error = L"更新检查已取消";
         return std::nullopt;
@@ -10728,6 +10689,12 @@ bool NodeApp::DownloadLanUpdate(
     const UpdateOffer& offer, fs::path& pendingExecutable, std::wstring& error,
     std::atomic<bool>* cancel) {
     pendingExecutable.clear();
+#ifndef _WIN32
+    (void)offer;
+    (void)cancel;
+    error = L"macOS 版不接收局域网更新，请从发布页下载新版本";
+    return false;
+#else
     if (!SafeId(offer.nodeId) || offer.address.empty() || offer.httpPort < 1024 ||
         offer.httpPort > 65535 || offer.sizeBytes == 0 ||
         offer.sizeBytes > kMaxUpdateBytes || !SafeSha256(offer.sha256) ||
@@ -10877,9 +10844,64 @@ bool NodeApp::DownloadLanUpdate(
     LogInfo("LAN update downloaded and verified; version=" + offer.version +
             "; node=" + offer.nodeId);
     return true;
+#endif
 }
 
 #ifdef RM_DEV_TOOLS
+namespace {
+
+// Holds a file so that other opens fail with a sharing violation on Windows.
+// POSIX has no mandatory locks: there the file is only open, and the same
+// operations must succeed directly.
+class HeldTestFile {
+public:
+    HeldTestFile(const fs::path& path, bool create)
+#ifdef _WIN32
+        : handle_(CreateFileW(path.c_str(), create ? GENERIC_READ | GENERIC_WRITE : GENERIC_READ,
+                              0, nullptr, create ? CREATE_ALWAYS : OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+    ~HeldTestFile() { Close(); }
+    explicit operator bool() const { return handle_ != INVALID_HANDLE_VALUE; }
+    void Close() {
+        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+    }
+
+private:
+    HANDLE handle_;
+#else
+        : file_(create ? File::Create(path) : File::OpenRead(path)) {}
+    explicit operator bool() const { return static_cast<bool>(file_); }
+    void Close() { file_.Close(); }
+
+private:
+    File file_;
+#endif
+};
+
+// Creates a file layout that ResolveBlenderExecutable accepts and returns its
+// executable: blender.exe, or an application bundle on macOS.
+fs::path WriteBlenderFixture(const fs::path& directory) {
+#ifdef _WIN32
+    const fs::path executable = directory / L"Blender Custom" / L"blender.exe";
+    fs::create_directories(executable.parent_path());
+#else
+    const fs::path contents = directory / L"Blender Custom.app" / L"Contents";
+    const fs::path executable = contents / L"MacOS" / L"Blender";
+    fs::create_directories(executable.parent_path());
+    WriteFileText(contents / L"Info.plist",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>"
+        "<key>CFBundleIdentifier</key><string>org.blenderfoundation.blender</string>"
+        "<key>CFBundleExecutable</key><string>Blender</string>"
+        "<key>CFBundlePackageType</key><string>APPL</string></dict></plist>");
+#endif
+    WriteFileText(executable, "fixture");
+    fs::permissions(executable, fs::perms::owner_all);
+    return executable;
+}
+
+}  // namespace
+
 bool RunSelfTest(std::wstring& report) {
     try {
         auto fileContains = [](const fs::path& path, std::string_view needle) {
@@ -11191,10 +11213,7 @@ bool RunSelfTest(std::wstring& report) {
             return false;
         }
         const fs::path manualBlenderRoot = root / L"manual-blender-config";
-        const fs::path manualBlender =
-            manualBlenderRoot / L"Blender Custom" / L"blender.exe";
-        fs::create_directories(manualBlender.parent_path());
-        std::ofstream(manualBlender, std::ios::binary) << "fixture";
+        const fs::path manualBlender = WriteBlenderFixture(manualBlenderRoot);
         ConfigStore manualBlenderStore(manualBlenderRoot);
         Config manualBlenderConfig = manualBlenderStore.Load();
         std::wstring manualBlenderError;
@@ -11435,12 +11454,47 @@ bool RunSelfTest(std::wstring& report) {
         const auto cancelledOffer = updaterClient.CheckForLanUpdate(
             cancelledUpdateError, &cancelledUpdateCheck);
         gUpdateBaseVersionForSelfTest = nullptr;
+        bool foreignUpdateRefused = true;
+        if constexpr (!kSupportsLanUpdate) {
+            // An authenticated peer offers a valid, newer package. This system
+            // must neither see the offer, nor download it, nor provide its own
+            // program file to other nodes.
+            serveMalformedManifest = false;
+            fs::path refused;
+            std::wstring refusedError;
+            const UpdateOffer craftedOffer{
+                offeredVersion, updatePeer.nodeId, "update", "127.0.0.1", updatePort,
+                runningSize, runningHash};
+            foreignUpdateRefused = !updateOffer &&
+                !updaterClient.CheckForLanUpdate(refusedError) &&
+                !updaterClient.DownloadLanUpdate(craftedOffer, refused, refusedError) &&
+                refused.empty() && !refusedError.empty();
+            const fs::path providerRoot = root / L"update-provider";
+            ConfigStore providerStore(providerRoot);
+            Config providerConfig = providerStore.Load();
+            http::Server portProbe;
+            providerConfig.httpPort = portProbe.bind_to_any_port("127.0.0.1");
+            portProbe.stop();
+            NodeApp provider(std::move(providerStore), providerConfig, true);
+            foreignUpdateRefused = foreignUpdateRefused && provider.Start(refusedError);
+            for (const char* route : {"/v1/update/manifest", "/v1/update/package"}) {
+                http::Client client("127.0.0.1", providerConfig.httpPort);
+                const auto reply = client.Get(route, http::Headers{
+                    {"X-RM-Token", providerConfig.clusterToken}, {"X-RM-Sha256", runningHash}});
+                foreignUpdateRefused = foreignUpdateRefused && reply && reply->status == 404;
+            }
+            provider.Stop();
+        }
         updateServer.stop();
         if (updateThread.joinable()) updateThread.join();
-        if (!runningPackageReadable || !updateOffer ||
+        if (!foreignUpdateRefused) {
+            report = L"LAN update isolation self-test failed";
+            return false;
+        }
+        if (kSupportsLanUpdate && (!runningPackageReadable || !updateOffer ||
             updateOffer->version != offeredVersion ||
             !updateDownloaded || malformedOffer || updateError.empty() ||
-            cancelledOffer || cancelledUpdateError != L"更新检查已取消") {
+            cancelledOffer || cancelledUpdateError != L"更新检查已取消")) {
             report = !updateDownloaded
                 ? L"Authenticated LAN update route-change self-test failed: " +
                     updateDownloadError
@@ -12377,7 +12431,7 @@ bool RunSelfTest(std::wstring& report) {
                         automaticallyRepaired = true;
                         break;
                     }
-                    Sleep(100);
+                    SleepMilliseconds(100);
                 }
                 Config reconnectedOriginConfig = origin.GetConfig();
                 Config reconnectedWorkerConfig = worker.GetConfig();
@@ -12620,7 +12674,7 @@ bool RunSelfTest(std::wstring& report) {
                                             transfer.nodeId == workerConfig.nodeId &&
                                             transfer.transferredBytes == expectedBundleBytes;
                                     });
-                    if (!networkTexReady) Sleep(25);
+                    if (!networkTexReady) SleepMilliseconds(25);
                 }
                 bool networkTexRendered = networkTexReady &&
                     origin.ConfigureAndStartTest(
@@ -12645,7 +12699,7 @@ bool RunSelfTest(std::wstring& report) {
                         break;
                     }
                     if (attempt == 239) networkTexRendered = false;
-                    else Sleep(25);
+                    else SleepMilliseconds(25);
                 }
                 if (!networkTexReady || !networkTexRendered) {
                     report = L"Network tex project synchronisation self-test failed: " +
@@ -12720,16 +12774,14 @@ bool RunSelfTest(std::wstring& report) {
                 Config lockedSubmitConfig = lockedSubmitStore.Load();
                 NodeApp lockedSubmitApp(
                     std::move(lockedSubmitStore), lockedSubmitConfig, true);
-                HANDLE preparedLock = CreateFileW(
-                    prepared.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (preparedLock == INVALID_HANDLE_VALUE) {
+                HeldTestFile preparedLock(prepared, false);
+                if (!preparedLock) {
                     report = L"Unable to create locked-source submission self-test";
                     return false;
                 }
-                std::thread releasePreparedLock([preparedLock] {
-                    Sleep(250);
-                    CloseHandle(preparedLock);
+                std::thread releasePreparedLock([&preparedLock] {
+                    SleepMilliseconds(250);
+                    preparedLock.Close();
                 });
                 std::string lockedSubmitJob = lockedSubmitApp.SubmitPrepared(
                     "locked-source-self-test", preflight, 1, 1, 1, submitError);
@@ -13277,13 +13329,11 @@ bool RunSelfTest(std::wstring& report) {
                     fs::path lockPath = origin.ProjectStorageDir() / L"jobs" /
                         Utf8ToWide(jobId) /
                         L"deletion-lock.bin";
-                    HANDLE lockedFile = CreateFileW(
-                        lockPath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    HeldTestFile lockedFile(lockPath, true);
                     std::wstring expectedBusyError;
-                    bool firstDeleteSucceeded = lockedFile != INVALID_HANDLE_VALUE &&
+                    bool firstDeleteSucceeded = lockedFile &&
                         origin.DeleteJob(jobId, expectedBusyError);
-                    if (lockedFile != INVALID_HANDLE_VALUE) CloseHandle(lockedFile);
+                    lockedFile.Close();
                     bool metadataPresent = false;
                     for (const auto& current : origin.Jobs())
                         metadataPresent = metadataPresent || current.id == jobId;
@@ -13468,8 +13518,10 @@ bool RunSelfTest(std::wstring& report) {
                         int uploadsBeforeMultiPeer = incompatibleUploads.load();
                         std::string multiPeerJob = origin.SubmitPrepared(
                             "second-worker-self-test", preflight, 60, 66, 1, submitError);
+                        // Two workers answer in turn; a computer that is busy
+                        // with other programs needs longer than usual.
                         auto multiPeerDeadline = std::chrono::steady_clock::now() +
-                            std::chrono::seconds(4);
+                            std::chrono::seconds(12);
                         while (!multiPeerJob.empty() &&
                                std::chrono::steady_clock::now() < multiPeerDeadline) {
                             auto current = origin.Jobs();

@@ -9,15 +9,8 @@
 namespace rm {
 namespace {
 
-constexpr int kManualResource = 201;  // RenderMesh.rc
-
 std::string LoadManual() {
-    const HRSRC resource =
-        FindResourceW(nullptr, MAKEINTRESOURCEW(kManualResource), MAKEINTRESOURCEW(10));
-    const HGLOBAL loaded = resource ? LoadResource(nullptr, resource) : nullptr;
-    const void* data = loaded ? LockResource(loaded) : nullptr;
-    if (!data) return {};
-    std::string text(static_cast<const char*>(data), SizeofResource(nullptr, resource));
+    std::string text = EmbeddedManual();
     std::erase(text, '\r');
     if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
     return text;
@@ -158,6 +151,23 @@ bool HeadingNames(const std::string& line, std::string_view command) {
 
 }  // namespace
 
+std::string PlatformText(std::string text) {
+#ifndef _WIN32
+    // The note about cmd.exe and PowerShell of the general help.
+    const size_t console = text.find("  In cmd.exe, use");
+    const size_t consoleEnd = text.find("  Use \"RenderMesh.exe help <command>\"");
+    if (console != std::string::npos && consoleEnd != std::string::npos)
+        text.erase(console, consoleEnd - console);
+    ReplaceAll(text, ".\\RenderMesh.exe", "RenderMesh");
+    ReplaceAll(text, "RenderMesh.exe", "RenderMesh");
+    ReplaceAll(text, "%LOCALAPPDATA%\\RenderMesh\\", "~/Library/Application Support/RenderMesh/");
+    ReplaceAll(text, "%LOCALAPPDATA%\\RenderMesh", "~/Library/Application Support/RenderMesh");
+    ReplaceAll(text, "blender.exe", "Blender.app");
+    ReplaceAll(text, " | Out-Host", "");
+#endif
+    return text;
+}
+
 std::string ManualText(std::string_view command) {
     std::vector<std::string> lines = SplitLines(LoadManual());
     if (!command.empty()) {
@@ -170,7 +180,13 @@ std::string ManualText(std::string_view command) {
         });
         lines = std::vector<std::string>(first, last);
     }
-    return RenderPlain(lines);
+    std::string text = RenderPlain(lines);
+#ifndef _WIN32
+    if (command.empty())
+        text = "本手册的示例按 Windows 的 PowerShell 编写。命令、选项、JSON 和退出码在 Mac 上相同；\n"
+               "\\\\nas\\media 对应 /Volumes/media，$变量 和管道要改成 zsh 的写法。\n" + text;
+#endif
+    return text;
 }
 
 }  // namespace rm

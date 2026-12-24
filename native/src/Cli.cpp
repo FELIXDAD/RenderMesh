@@ -24,6 +24,7 @@ constexpr int kExitNotRunning = 3;
 
 // ------------------------------------------------------------------ output
 
+#ifdef _WIN32
 // A GUI-subsystem program has no console of its own. Write to redirected
 // handles (pipes and files from scripts or agents) directly; otherwise attach
 // to the console of the parent process.
@@ -91,6 +92,20 @@ private:
     HANDLE err_ = nullptr;
     bool attached_ = false;
 };
+#else
+class Output {
+public:
+    void Out(std::string_view text) { Write(stdout, text); }
+    void Err(std::string_view text) { Write(stderr, text); }
+    void Manual(const std::string& text) { Out(text); }
+
+private:
+    static void Write(FILE* stream, std::string_view text) {
+        std::fwrite(text.data(), 1, text.size(), stream);
+        std::fflush(stream);
+    }
+};
+#endif
 
 // ------------------------------------------------------------------ help
 
@@ -427,7 +442,7 @@ std::string GeneralHelp() {
     std::string text = kGeneralHelp;
     const size_t token = text.find("%VERSION%");
     text.replace(token, 9, kRenderMeshAppVersion);
-    return text;
+    return PlatformText(std::move(text));
 }
 
 // ------------------------------------------------------------------ arguments
@@ -455,7 +470,7 @@ const std::set<std::string> kFlagOptions = {
     "--json", "--ignore-warnings", "--wait", "--then-start", "--now",
     "--show-matching-id"};
 
-Arguments Parse(int count, LPWSTR* values) {
+Arguments Parse(int count, wchar_t** values) {
     Arguments arguments;
     arguments.dataDir = DefaultDataDirectory();
     arguments.command = WideToUtf8(values[1]);
@@ -480,7 +495,8 @@ Arguments Parse(int count, LPWSTR* values) {
     }
     arguments.json = arguments.flags.contains("--json");
     if (auto dir = arguments.options.find("--data-dir"); dir != arguments.options.end())
-        arguments.dataDir = dir->second;
+        // Blender runs with another working directory.
+        arguments.dataDir = fs::absolute(dir->second);
     return arguments;
 }
 
@@ -504,12 +520,13 @@ public:
             body["ok"] = true;
             output_.Out(body.dump() + "\n");
         } else {
-            output_.Out(text);
+            output_.Out(PlatformText(text));
         }
         return kExitOk;
     }
 
-    int Failure(int code, const std::string& error, const json& details = json::object()) {
+    int Failure(int code, const std::string& message, const json& details = json::object()) {
+        const std::string error = PlatformText(message);
         if (json_) {
             json body = details;
             body["ok"] = false;
@@ -585,8 +602,7 @@ private:
 std::string FormatTime(int64_t milliseconds) {
     if (milliseconds <= 0) return "-";
     const auto seconds = static_cast<time_t>(milliseconds / 1000);
-    std::tm local{};
-    localtime_s(&local, &seconds);
+    const std::tm local = LocalTime(seconds);
     char text[32]{};
     std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &local);
     return text;
@@ -772,7 +788,7 @@ int Submit(const Arguments& arguments, Reporter& reporter, LocalNode& node,
     if (arguments.flags.contains("--wait")) {
         // Wait while the copy goes to the participating computers.
         while (job.value("stage", "") == "uploading") {
-            Sleep(1000);
+            SleepMilliseconds(1000);
             if (!node.Call("GET", "/v5/local/job?id=" + id, {}, reply, error, code))
                 return reporter.Failure(kExitNotRunning, error);
             if (!reply.value("ok", false))
@@ -811,7 +827,7 @@ int Storage(const Arguments& arguments, Reporter& reporter, LocalNode& node, Out
         : node.Call("POST", "/v5/local/storage",
                     {{"mode", mode},
                      {"folder", words.size() < 2 ? std::string{}
-                          : WideToUtf8(fs::absolute(words[1]).wstring())}},
+                          : WideToUtf8(AbsolutePath(words[1]).wstring())}},
                     reply, error, code, 300);
     if (!called) return reporter.Failure(kExitNotRunning, error);
     if (!reply.value("ok", false))
@@ -847,7 +863,7 @@ int WaitForJob(const Arguments& arguments, Reporter& reporter, LocalNode& node,
         if (!node.Call("GET", std::string("/v5/local/job?frames=") + (frame ? "1" : "0") +
                            "&id=" + id, {}, reply, error, code)) {
             if (++unanswered >= 15) return reporter.Failure(kExitNotRunning, error, details);
-            Sleep(1000);
+            SleepMilliseconds(1000);
             continue;
         }
         unanswered = 0;
@@ -891,7 +907,7 @@ int WaitForJob(const Arguments& arguments, Reporter& reporter, LocalNode& node,
         if (timeout && std::chrono::steady_clock::now() >= deadline)
             return reporter.Failure(kExitFailed, "The time is over. The job continues; its "
                                     "stage is " + stage + ".", details);
-        Sleep(1000);
+        SleepMilliseconds(1000);
     }
 }
 
@@ -943,7 +959,7 @@ int JobAction(const Arguments& arguments, Reporter& reporter, LocalNode& node,
         if (const auto tests = arguments.Option("--test-frames"); !tests.empty())
             body["test_frames"] = WideToUtf8(tests);
         if (const auto folder = arguments.Option("--output"); !folder.empty())
-            body["output"] = WideToUtf8(fs::absolute(folder).wstring());
+            body["output"] = WideToUtf8(AbsolutePath(folder).wstring());
         body["start_after_test"] = arguments.flags.contains("--then-start");
     } else if (action == "stop") {
         body["now"] = arguments.flags.contains("--now");
@@ -1235,7 +1251,7 @@ int Update(const Arguments& arguments, Reporter& reporter, LocalNode& node, Outp
                                 " is available from " + reply->value("from", "") + ".\n");
     // The program replaces itself and starts again with the same options.
     for (int attempt = 0; attempt < 90; ++attempt) {
-        Sleep(1000);
+        SleepMilliseconds(1000);
         json status;
         std::string error;
         int code = 0;
@@ -1282,7 +1298,7 @@ int StorageCheck(const Arguments& arguments, Reporter& reporter, LocalNode& node
     int exitCode = 0;
     auto reply = Request(node, reporter, "POST", "/v5/local/storage-check",
                          {{"folder", words.size() < 2 ? std::string{}
-                               : WideToUtf8(fs::absolute(words[1]).wstring())}}, exitCode, 300);
+                               : WideToUtf8(AbsolutePath(words[1]).wstring())}}, exitCode, 300);
     if (!reply) return exitCode;
     std::string text = "Folder:     " + reply->value("path", "") + "\n" +
         "Library:    " + (reply->value("library_id", "").empty()
@@ -1307,7 +1323,7 @@ int StorageMove(const Arguments& arguments, Reporter& reporter, LocalNode& node,
     int shown = -1;
     bool waiting = false;
     for (;;) {
-        Sleep(500);
+        SleepMilliseconds(500);
         const json state = json::parse(
             ReadFileText(node.DataDir() / L"storage-move.json"), nullptr, false);
         if (!state.is_object()) continue;
@@ -1317,11 +1333,7 @@ int StorageMove(const Arguments& arguments, Reporter& reporter, LocalNode& node,
             return reporter.Success({{"project_storage", folder}, {"message", message}},
                                     message + "\n");
         if (name == "failed") return reporter.Failure(kExitFailed, message);
-        const HANDLE process =
-            OpenProcess(SYNCHRONIZE, FALSE, state.value("process", DWORD{0}));
-        const bool running = process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-        if (process) CloseHandle(process);
-        if (!running)
+        if (!ProcessIsRunning(state.value("process", uint32_t{0})))
             return reporter.Failure(kExitFailed, "RenderMesh stopped while the files moved. The "
                                     "old folder is still in use.");
         if (!message.empty()) {
@@ -1351,7 +1363,7 @@ bool IsCommandLineCommand(const std::wstring& argument) {
                                      argument != L"serve");
 }
 
-int RunCommandLine(int count, LPWSTR* values) {
+int RunCommandLine(int count, wchar_t** values) {
     Output output;
     Arguments arguments = Parse(count, values);
     Reporter reporter(output, arguments.json);
@@ -1362,7 +1374,7 @@ int RunCommandLine(int count, LPWSTR* values) {
         const std::string topic = !wholeManual ? command
             : arguments.positional.empty() ? std::string{}
                                            : WideToUtf8(arguments.positional.front());
-        const std::string text = ManualText(topic);
+        const std::string text = PlatformText(ManualText(topic));
         if (text.empty())
             return reporter.Failure(kExitUsage, "There is no command \"" + topic + "\".");
         if (arguments.json) return reporter.Success({{"help", text}}, text);
@@ -1375,7 +1387,10 @@ int RunCommandLine(int count, LPWSTR* values) {
         if (!arguments.positional.empty()) {
             const std::string topic = WideToUtf8(arguments.positional.front());
             for (const auto& entry : kCommandHelp)
-                if (topic == entry.name) return reporter.Success({{"help", entry.text}}, entry.text);
+                if (topic == entry.name) {
+                    const std::string text = PlatformText(entry.text);
+                    return reporter.Success({{"help", text}}, text);
+                }
             return reporter.Failure(kExitUsage, "There is no command \"" + topic + "\".");
         }
         const std::string text = GeneralHelp();

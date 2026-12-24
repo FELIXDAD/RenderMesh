@@ -12,4 +12,8 @@ namespace rm {
 // With a command, returns its section; empty when it has none.
 std::string ManualText(std::string_view command = {});
 
+// The help and the manual are written for Windows. Adapts names and paths to
+// the system of this build; does nothing on Windows.
+std::string PlatformText(std::string text);
+
 }  // namespace rm

@@ -23,7 +23,7 @@ bool WaitUntil(const std::function<bool()>& condition, int seconds) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     while (std::chrono::steady_clock::now() < deadline) {
         if (condition()) return true;
-        Sleep(50);
+        SleepMilliseconds(50);
     }
     return condition();
 }
@@ -41,36 +41,88 @@ std::vector<fs::path> LocalLeftovers(const fs::path& root) {
     return found;
 }
 
-std::wstring CheckPaths() {
-    const SharedLibrary named = LibraryAt(L"\\\\nas\\media\\RenderMesh", "lib-1");
-    const SharedLibrary numbered = LibraryAt(L"\\\\10.0.0.5\\media\\RenderMesh", "lib-1");
+#ifdef _WIN32
+std::wstring CheckPaths(const fs::path&) {
+    const fs::path one = L"\\\\nas\\media", two = L"\\\\10.0.0.5\\media";
+    const fs::path other = L"\\\\nas\\other\\t.png";
+    const auto use = [](int) {};
+#else
+// Two computers that mounted the same share in different folders and know its
+// server by another name.
+std::wstring CheckPaths(const fs::path& root) {
+    const fs::path one = root / "mounts-1" / "Media", two = root / "mounts-2" / "Media-1";
+    const fs::path other = root / "mounts-1" / "other" / "t.png";
+    const char* before = getenv("RENDERMESH_TEST_SHARES");
+    const std::string saved = before ? before : "";
+    for (const auto& folder : {one, two, other.parent_path()}) fs::create_directories(folder);
+    const auto use = [&](int computer) {
+        const std::string shares = computer == 1
+            ? one.string() + "=nas/media;" + other.parent_path().string() + "=nas/other"
+            : two.string() + "=10.0.0.5/Media;" + other.parent_path().string() + "=nas/other";
+        setenv("RENDERMESH_TEST_SHARES", shares.c_str(), 1);
+    };
+    struct Restore {
+        std::string value;
+        ~Restore() {
+            if (value.empty()) unsetenv("RENDERMESH_TEST_SHARES");
+            else setenv("RENDERMESH_TEST_SHARES", value.c_str(), 1);
+        }
+    } restore{saved};
+#endif
+    use(2);
+    const SharedLibrary numbered = LibraryAt(two / L"RenderMesh", "lib-1");
+    use(1);
+    const SharedLibrary named = LibraryAt(one / L"RenderMesh", "lib-1");
     struct Case {
-        const wchar_t* path;
+        fs::path path;
         const char* reference;
-        const wchar_t* elsewhere;
+        fs::path elsewhere;
     };
     const Case cases[] = {
-        {L"\\\\nas\\media\\RenderMesh\\jobs\\a\\s.blend", "library://jobs/a/s.blend",
-         L"\\\\10.0.0.5\\media\\RenderMesh\\jobs\\a\\s.blend"},
-        {L"\\\\NAS\\Media\\Projects\\t.png", "share://Projects/t.png",
-         L"\\\\10.0.0.5\\media\\Projects\\t.png"},
-        {L"\\\\nas\\other\\t.png", "net://nas/other/t.png", L"\\\\nas\\other\\t.png"},
+        {one / L"RenderMesh" / L"jobs" / L"a" / L"s.blend", "library://jobs/a/s.blend",
+         two / L"RenderMesh" / L"jobs" / L"a" / L"s.blend"},
+        {one.parent_path() / L"MEDIA" / L"Projects" / L"t.png", "share://Projects/t.png",
+         two / L"Projects" / L"t.png"},
+        {other, "net://nas/other/t.png", other},
     };
     for (const auto& value : cases) {
+        use(1);
         const std::string reference = MakeLibraryReference(named, value.path);
-        if (reference != value.reference ||
-            ResolveLibraryReference(numbered, reference) != fs::path(value.elsewhere))
-            return L"路径换算不正确：" + std::wstring(value.path) + L" → " +
-                Utf8ToWide(reference) + L" → " +
-                ResolveLibraryReference(numbered, reference).wstring();
+        use(2);
+        const fs::path resolved = ResolveLibraryReference(numbered, reference);
+        if (reference != value.reference || resolved != value.elsewhere)
+            return L"路径换算不正确：" + value.path.wstring() + L" → " + Utf8ToWide(reference) +
+                L" → " + resolved.wstring();
     }
+    use(1);
     for (const char* reference :
          {"library://../secret", "library://a/../../b", "share://", "library:///abs",
           "library://a\\..\\b", "library://C:/x", "net://server", "file:///c:/x"})
         if (!ResolveLibraryReference(named, reference).empty())
             return L"危险路径没有被拒绝：" + Utf8ToWide(reference);
-    if (NetworkShareRoot(L"\\\\nas\\media\\a\\b") != fs::path(L"\\\\nas\\media"))
-        return L"共享根目录识别错误";
+    if (NetworkShareRoot(one / L"a" / L"b") != one) return L"共享根目录识别错误";
+#ifndef _WIN32
+    // Text that a Windows user would send, and a share that is not mounted.
+    if (ToNetworkPath(L"\\\\NAS\\media\\Projects\\t.png") != one / "Projects" / "t.png" ||
+        ToNetworkPath(L"smb://user@nas/Media/a%20b") != one / "a b" ||
+        ToNetworkPath(L"\\\\renamed\\other\\t.png") != other ||
+        ToNetworkPath(L"\\\\nas\\absent\\t.png") || ToNetworkPath(root / "local.png"))
+        return L"服务器地址没有换算成宗卷位置";
+    fs::rename(one, root / "mounts-1" / "away");
+    FileStamp stamp;
+    SystemError code = kNoSystemError;
+    const bool found = ReadFileStamp(one / "RenderMesh", stamp, code);
+    if (found || !IsNetworkOutage(code) ||
+        MakeLibraryReference(named, one / "RenderMesh" / "a.png") != "library://a.png")
+        return L"没有连接的共享被当作文件已删除";
+    // Only a folder of the share is mounted.
+    setenv("RENDERMESH_TEST_SHARES", (two.string() + "=nas/media/Projects").c_str(), 1);
+    const SharedLibrary part = LibraryAt(two / "RenderMesh", "lib-1");
+    if (MakeLibraryReference(part, two / "t.png") != "share://Projects/t.png" ||
+        ResolveLibraryReference(part, "share://Projects/t.png") != two / "t.png" ||
+        !ResolveLibraryReference(part, "share://Other/t.png").empty())
+        return L"只连接共享里的一个文件夹时，路径换算不正确";
+#endif
     FileStamp base{100, 50'000'000'000ull, false};
     FileStamp rounded{100, 50'010'000'000ull, false};
     FileStamp later{100, 50'100'000'000ull, false};
@@ -85,16 +137,26 @@ std::wstring CheckPaths() {
 std::wstring CheckTemporaryFolder(const fs::path& root) {
     const fs::path folder = root / L"temp of renderer" / L"package";
     const fs::path log = root / L"temporary-folder.log";
+#ifdef _WIN32
     wchar_t system[MAX_PATH]{};
     GetSystemDirectoryW(system, MAX_PATH);
+    const fs::path program = fs::path(system) / L"cmd.exe";
+    const std::vector<std::wstring> arguments{L"/d", L"/c", L"set", L"T"};
+    const std::vector<std::string> variables{"TEMP=", "TMP="};
+#else
+    const fs::path program = "/usr/bin/env";
+    const std::vector<std::wstring> arguments;
+    const std::vector<std::string> variables{"TMPDIR="};
+#endif
     const ProcessResult process = RunProcess(
-        fs::path(system) / L"cmd.exe",
-        {L"/d", L"/c", L"set", L"T"}, log, nullptr, std::chrono::seconds(20),
+        program, arguments, log, nullptr, std::chrono::seconds(20),
         [&] { WriteFileText(folder / L"tile.exr", "tile"); }, folder);
     const std::string text = ReadFileText(log);
     const std::string expected = WideToUtf8(folder.wstring());
-    if (!process.started || text.find("TEMP=" + expected) == std::string::npos ||
-        text.find("TMP=" + expected) == std::string::npos)
+    if (!process.started ||
+        !std::all_of(variables.begin(), variables.end(), [&](const std::string& name) {
+            return text.find(name + expected) != std::string::npos;
+        }))
         return L"渲染程序的临时文件夹没有改到本机文件的位置：" + Utf8ToWide(text);
     if (fs::exists(folder)) return L"渲染程序的临时文件没有清理";
     return {};
@@ -403,7 +465,7 @@ private:
         if (!BothAreFree(5)) return L"关闭开关后没有立即停止渲染：" + Describe(id);
         if (!WaitForText(id, L"本机已停止渲染", 10))
             return L"没有说明本机已停止渲染：" + origin_->Waiting(id).reason;
-        Sleep(1500);
+        SleepMilliseconds(1500);
         if (origin_->AssignedCount() || worker_->AssignedCount() ||
             ConfigStore(root_ / L"origin").Load().renderPaused != true)
             return L"停止渲染后又接了新的帧";
@@ -424,7 +486,7 @@ private:
         if (error = RenderLongFrames(toggled); !error.empty()) return error;
         for (NodeApp* node : {origin_.get(), worker_.get()}) {
             if (!node->PauseRendering(true, error)) return error;
-            Sleep(130);
+            SleepMilliseconds(130);
             if (!node->PauseRendering(false, error)) return error;
         }
         if (!WaitStage(toggled, JobStage::Completed, 60))
@@ -549,7 +611,7 @@ private:
         // Without --then-start, the job stops after the test frames.
         const std::string stops = StartJob("stops", 4, error);
         if (stops.empty()) return L"测试帧没有完成：" + error;
-        Sleep(700);
+        SleepMilliseconds(700);
         if (origin_->FindJob(stops)->stage != JobStage::TestCompleted)
             return L"没有等待确认就开始了全速渲染";
         for (int frame : {1, 3}) fs::remove(FaultFile(frame));
@@ -589,7 +651,7 @@ private:
             }, 15))
             return L"无法模拟 NAS 断开";
         const bool noticed = WaitUntil([&] { return !origin_->LibraryState().Online(); }, 10);
-        Sleep(2500);
+        SleepMilliseconds(2500);
         const auto paused = origin_->FindJob(id);
         size_t completed = 0, failed = 0;
         for (const auto& frame : paused->frames) {
@@ -652,8 +714,15 @@ std::wstring CheckCompanyDefaults() {
     const Case cases[] = {
         {"shared_library = \\\\nas\\media\\Farm\n", L"\\\\nas\\media\\Farm"},
         {"\xEF\xBB\xBF# note\r\n[RenderMesh]\r\nshared_library=\"//nas/media/\xE5\xBA\x93\"\r\n",
+#ifdef _WIN32
          L"\\\\nas\\media\\\u5E93"},
         {"shared_library=Z:\\Farm", L"Z:\\Farm"},
+#else
+         L"//nas/media/\u5E93"},
+        {"shared_library=Z:\\Farm", L""},  // a drive letter names no server
+        {"shared_library=smb://nas/media/Farm", L"smb://nas/media/Farm"},
+        {"shared_library=/Volumes/media/Farm/", L"/Volumes/media/Farm/"},
+#endif
         {"", L""},
         {"shared_library=\nother=1", L""},
         {"shared_library=Farm", L""},
@@ -671,7 +740,7 @@ std::wstring CheckCompanyDefaults() {
 }
 
 bool RunLibrarySelfTest(const fs::path& root, std::wstring& report) {
-    std::wstring error = CheckPaths();
+    std::wstring error = CheckPaths(root);
     if (error.empty()) error = CheckCompanyDefaults();
     if (error.empty()) error = CheckTemporaryFolder(root);
     if (error.empty()) {

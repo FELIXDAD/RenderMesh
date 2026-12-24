@@ -26,6 +26,7 @@ struct RenderPackageRequest {
     // names in `knownMissing`. With another version than `requiredVersion`,
     // the project must also open without unknown nodes and engines.
     fs::path artifactDir;
+    fs::path libraryShare;  // root of the share that holds the library
     std::string requiredVersion;
     std::string requiredEngine;
     std::vector<std::string> knownMissing;
