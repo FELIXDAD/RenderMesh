@@ -1,6 +1,6 @@
 # RenderMesh 使用指南
 
-适用于 **0.3.0-nas.4 / Windows x64**。命令行操作见 [CLI 指南](CLI.md)，下载见 [0.3.0-nas.4 预发布版](https://github.com/FELIXDAD/RenderMesh/releases/tag/v0.3.0-nas.4)。
+适用于 **0.4.0 / Windows x64**。命令行操作见 [CLI 指南](CLI.md)，下载 [RenderMesh.exe](https://github.com/FELIXDAD/RenderMesh/releases/latest/download/RenderMesh.exe)。
 
 ## 1. 认识三个名称
 
@@ -12,13 +12,13 @@
 
 ## 2. 安装和首次启动
 
-1. 下载 `RenderMesh-Windows-x64-0.3.0-nas.4.zip`。
-2. 解压到可写的固定目录，例如 `D:\Apps\RenderMesh`。不要直接在 ZIP 内运行。
-3. 双击 `RenderMesh.exe`。
+1. 下载 [RenderMesh.exe](https://github.com/FELIXDAD/RenderMesh/releases/latest/download/RenderMesh.exe)。
+2. 放到可写的固定文件夹，例如 `D:\Apps\RenderMesh`。以后更新都在这里替换，文件名保持 `RenderMesh.exe`。
+3. 双击 `RenderMesh.exe`。如果双击没有反应，或 Windows 提示“已保护你的电脑”：右键 `RenderMesh.exe`，选“属性”，勾选“解除锁定”，点“确定”，再双击。原因是程序没有商业代码签名，Windows 会拦截从网上下载的文件。每次手动下载后做一次；通过局域网更新装上的新版本通常不会被拦。
 4. 如果 Windows 询问网络权限，允许实际使用的专用网络或域网络。
 5. 在设置页确认 Blender 路径。
 
-RenderMesh 本身无需安装，也不需要管理员权限。Blender 的 MSI 安装可能要求系统授权。EXE 当前未做商业代码签名，Windows 可能显示未知发布者。
+RenderMesh 本身无需安装，也不需要管理员权限。Blender 的 MSI 安装可能要求系统授权。
 
 程序会查找标准安装目录、PATH 和程序旁的 `Blender\blender.exe`。找不到时，可在设置页：
 
@@ -171,11 +171,11 @@ shot010/
 
 ## 9. 更新
 
-从 [Releases](https://github.com/FELIXDAD/RenderMesh/releases) 下载新版本。停止任务并退出 RenderMesh 后，替换程序文件。保留数据目录。
+下载新的 [RenderMesh.exe](https://github.com/FELIXDAD/RenderMesh/releases/latest/download/RenderMesh.exe)。停止任务并退出 RenderMesh 后，在原来的文件夹里替换旧文件，再打开。设置和任务保存在数据目录里，不受影响。旧版本还在运行时，打开新文件只会显示旧窗口。
 
 同一匹配组内的节点也可以发现其他已认证节点上的新版本。看到更新提示后选择“立即更新”，程序会校验、替换并重启。局域网更新依赖对同组电脑的信任。
 
-建议同一组电脑统一使用当前版本。带后缀的版本（例如 0.3.0-nas.4）不参与局域网更新，需要在每台电脑上手动替换程序。
+建议同一组电脑统一使用当前版本。带后缀的版本（0.3.0-nas.1 到 nas.4）不会收到更新提示，需要手动替换一次 `RenderMesh.exe`；换到 0.4.0 以后可以使用局域网更新。
 
 ## 10. 常见问题
 
@@ -190,7 +190,7 @@ shot010/
 | 只渲染了测试帧，后面的帧没有动 | 状态是“待全速渲染”时，任务在等你确认。右键选择“全速渲染”；多个任务可以一起选中，右键“批量全速渲染” |
 | 测试帧失败 | 查看该帧日志；检查 Blender 版本、插件、素材、GPU 和输出权限 |
 | 一直排队，或状态显示“等待电脑” | 选中任务，状态栏说明每台电脑为什么没有接单：有人在使用、没有共享、离线，或渲染不了这个工程。处理后自动继续；一个任务在等待时不影响其他任务。命令行的处理方法见 [CLI 指南流程五](CLI.md#流程五任务不动时怎么恢复) |
-| 0.3.0-nas.2 或更早的版本里，所有任务都停在排队 | 排在最前的任务派不出去，堵住了后面的任务；测试帧含第 0 帧时一定会这样。把提交电脑更新到 0.3.0-nas.3，或停止最前面的任务。恢复步骤见 [CLI 指南](CLI.md#030-nas2-和更早的版本) |
+| 0.3.0-nas.2 或更早的版本里，所有任务都停在排队 | 排在最前的任务派不出去，堵住了后面的任务；测试帧含第 0 帧时一定会这样。把提交电脑更新到 0.4.0，或停止最前面的任务。恢复步骤见 [CLI 指南](CLI.md#030-nas2-和更早的版本) |
 | 合成器输出缺失 | 确认工程启用合成、File Output 节点未静音且能在 Blender 中产出；检查日志与磁盘空间 |
 | 关掉窗口后节点离线 | 关闭行为可能设为退出；改为最小化到通知区域 |
 | CLI 返回退出码 3 | 先打开桌面程序或运行 `serve`；确认命令和节点使用同一数据目录 |
@@ -240,7 +240,7 @@ shared_library = \\nas\media\RenderMesh
 
 ### 不想占用 C 盘
 
-NAS 模式不会把工程和成片复制到本机。但是 Blender 渲染大分辨率的 Cycles 画面时，会在本机写分块缓存，每帧可能有几百 MB 到几 GB，渲完就删除。0.3.0-nas.4 起，这些临时文件放在“本机文件”的位置。
+NAS 模式不会把工程和成片复制到本机。但是 Blender 渲染大分辨率的 Cycles 画面时，会在本机写分块缓存，每帧可能有几百 MB 到几 GB，渲完就删除。0.4.0 起，这些临时文件放在“本机文件”的位置。
 
 1. 打开“设置”，找到“本机文件”，点“更改位置…”。
 2. 选择其他盘，例如 `D:\`，程序会在里面新建 `RenderMesh-local` 文件夹。也可以选一个空文件夹。不能选 NAS。

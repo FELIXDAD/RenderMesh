@@ -1,6 +1,6 @@
 # 命令行指南
 
-适用于 RenderMesh 0.3.0-nas.4。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
+适用于 RenderMesh 0.4.0。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
 
 这份手册已经编进程序，不用联网：`RenderMesh.exe -help` 显示全文，`RenderMesh.exe submit -help` 只看一个命令。
 
@@ -521,7 +521,7 @@ update install
 
 `update` 在同组电脑上查找更新的版本。`update install` 下载、校验、替换程序并按原来的方式重新启动，数据目录和 `serve` 方式不变；新版本启动失败会自动换回旧版本。安装前先让本机的渲染停下来。
 
-带后缀的版本（例如 `0.3.0-nas.4`）不参与局域网更新，要手动替换程序文件。
+带后缀的版本（例如 `0.3.0-nas.4`）不参与局域网更新，要手动替换一次 `RenderMesh.exe`。
 
 ```powershell
 .\RenderMesh.exe update | Out-Host

@@ -116,18 +116,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native\package.ps1
 1. 构建分发版和开发版。
 2. 运行内置自检、UI 回归及传输、发现、更新等专项检查。
 3. 有 Python 时执行历史任务导入测试。
-4. 生成分发 EXE 和 ZIP。
+4. 生成分发文件 `dist/<版本>/RenderMesh.exe`。
 
-ZIP 包含 `RenderMesh.exe`、中文快速指南、项目许可证和第三方声明。Blender、工具链和开发 EXE 不随包分发。
+分发文件的名字固定是 `RenderMesh.exe`，不带版本号，这样每次更新都替换同一个文件，防火墙和开机启动的设置继续有效。Blender、工具链和开发 EXE 不分发。
 
 已有对应构建时可用 `-SkipBuild`。已有同版本 EXE 且内容不同时，脚本拒绝覆盖；发布不同二进制前先更新版本。版本涉及：
 
 - `native/src/Core.hpp`
-- `native/RenderMesh.rc`
-- `native/package.ps1` 的默认包名
+- `native/RenderMesh.rc` 和 `native/app.manifest`
 - README、使用指南和快速指南中的版本
 
-当前默认产物为 `dist/RenderMesh-0.3.0.exe` 和 `dist/RenderMesh-Windows-x64-0.3.0.zip`。发布到 GitHub Releases，不放入源码提交。
+把 `RenderMesh.exe` 上传到 GitHub Releases，不放入源码提交。`releases/latest/download/RenderMesh.exe` 始终指向最新的正式版。
 
 ## 6. 代码目录
 

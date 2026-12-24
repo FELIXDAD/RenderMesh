@@ -1,4 +1,4 @@
-RenderMesh 0.3.0-nas.4 — Windows x64 快速指南
+RenderMesh 0.4.0 — Windows x64 快速指南
 =======================================
 
 用途
@@ -11,7 +11,8 @@ RenderMesh 0.3.0-nas.4 — Windows x64 快速指南
 
 1. 启动
 -------
-解压 ZIP 到固定、可写的目录，双击 RenderMesh.exe。
+把 RenderMesh.exe 放到固定、可写的文件夹，双击运行。不要在 ZIP 里直接运行。
+如果双击没有反应：右键 RenderMesh.exe → 属性 → 勾选“解除锁定” → 确定，再双击。
 RenderMesh 本身不需要 Python 或 .NET。
 渲染需要单独安装 Blender；建议各台电脑使用相同主、次版本，不同版本能渲染时也会参与。
 在设置页检查 Blender 路径。自定义位置可用“手动指定…”选择。

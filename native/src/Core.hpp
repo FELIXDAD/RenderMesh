@@ -33,7 +33,7 @@ using json = nlohmann::json;
 // numeric versions take one. A suffix keeps a special build out of that. Test
 // builds set RM_APP_VERSION to exercise the update itself.
 #ifndef RM_APP_VERSION
-#define RM_APP_VERSION "0.3.0-nas.4"
+#define RM_APP_VERSION "0.4.0"
 #endif
 inline constexpr char kRenderMeshAppVersion[] = RM_APP_VERSION;
 inline constexpr int kBlenderFrameMin = 0;

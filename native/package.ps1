@@ -5,7 +5,6 @@ param(
     # embedded self-test and the UI regression suite; the shipped exe runs every
     # functional test.
     [string]$DevExecutable = '',
-    [string]$OutputFileName = 'RenderMesh-Windows-x64-0.3.0.zip',
     [switch]$SkipBuild
 )
 
@@ -45,14 +44,12 @@ $productVersion = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
 if ($productVersion -notmatch '^\d+\.\d+\.\d+$') {
     throw "Release executable has an invalid product version: $productVersion"
 }
-$expectedOutputFileName = "RenderMesh-Windows-x64-$productVersion.zip"
-if ($OutputFileName -ne $expectedOutputFileName) {
-    throw "Package name must match the executable version: $expectedOutputFileName"
-}
-$standaloneExe = Join-Path $distRoot "RenderMesh-$productVersion.exe"
+# The published file is always RenderMesh.exe, so that an update replaces the
+# same file; the firewall and the auto-start entry remember its path.
+$releaseExe = Join-Path $distRoot "$productVersion\RenderMesh.exe"
 $sourceExeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash
-if (Test-Path -LiteralPath $standaloneExe -PathType Leaf) {
-    $publishedExeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $standaloneExe).Hash
+if (Test-Path -LiteralPath $releaseExe -PathType Leaf) {
+    $publishedExeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $releaseExe).Hash
     if ($publishedExeHash -ne $sourceExeHash) {
         throw "Version $productVersion already has a different published EXE. Bump the version before packaging another build."
     }
@@ -99,36 +96,13 @@ try {
         Write-Warning 'Python was not found; the legacy job history import test did not run.'
     }
 
-    if (-not (Test-Path -LiteralPath $standaloneExe -PathType Leaf)) {
-        Copy-Item -LiteralPath $exe -Destination $standaloneExe
-    }
-
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'RenderMesh.exe')
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'QUICKSTART-zh-CN.txt') -Destination $stage
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $stage 'LICENSE.txt')
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Destination $stage
-
-    if ([IO.Path]::GetFileName($OutputFileName) -ne $OutputFileName -or
-        -not $OutputFileName.EndsWith('.zip', [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Package output name must be a simple .zip file name.'
-    }
-    $zip = Join-Path $distRoot $OutputFileName
-    Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath $stage).FullName `
-        -DestinationPath $zip -CompressionLevel Optimal -Force
-    $sha256 = [Security.Cryptography.SHA256]::Create()
-    $stream = [IO.File]::OpenRead($zip)
-    try {
-        $hash = -join ($sha256.ComputeHash($stream) | ForEach-Object { $_.ToString('X2') })
-    } finally {
-        $stream.Dispose()
-        $sha256.Dispose()
-    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $releaseExe) | Out-Null
+    Copy-Item -LiteralPath $exe -Destination $releaseExe -Force
     [pscustomobject]@{
-        FullName = $zip
-        StandaloneExe = $standaloneExe
-        ExeLength = (Get-Item -LiteralPath $exe).Length
-        Length = (Get-Item -LiteralPath $zip).Length
-        SHA256 = $hash
+        FullName = $releaseExe
+        Version = $productVersion
+        Length = (Get-Item -LiteralPath $releaseExe).Length
+        SHA256 = $sourceExeHash
     }
 } finally {
     if (Test-Path -LiteralPath $stage) {
