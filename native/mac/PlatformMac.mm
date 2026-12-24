@@ -176,6 +176,13 @@ bool ProcessIsRunning(uint32_t processId) {
 
 uint32_t CurrentProcessId() { return static_cast<uint32_t>(getpid()); }
 
+fs::path ProgramFolder() {
+    const fs::path directory = ExecutableDirectory();  // RenderMesh.app/Contents/MacOS
+    const fs::path contents = directory.parent_path();
+    return directory.filename() == "MacOS" && contents.filename() == "Contents"
+        ? contents.parent_path().parent_path() : directory;
+}
+
 std::string EmbeddedManual() {
     unsigned long size = 0;  // -sectcreate in mac/Makefile
     const uint8_t* data = getsectiondata(&_mh_execute_header, "__TEXT", "__manual", &size);

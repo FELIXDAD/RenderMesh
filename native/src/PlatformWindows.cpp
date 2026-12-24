@@ -424,6 +424,8 @@ bool ProcessIsRunning(uint32_t processId) {
 
 uint32_t CurrentProcessId() { return GetCurrentProcessId(); }
 
+fs::path ProgramFolder() { return ExecutableDirectory(); }
+
 std::string EmbeddedManual() {
     constexpr int kManualResource = 201;  // RenderMesh.rc
     const HRSRC resource =

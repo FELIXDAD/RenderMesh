@@ -1,7 +1,7 @@
 """End-to-end test of the company NAS mode with a real NAS and real Blender.
 
 Usage: python test-nas-library.py <RenderMesh-dev.exe> <blender.exe> <nas folder> <local folder>
-                                  [main|changed|outage|queue|retry|local|stop|versions] [<other blender.exe>]
+                                  [main|changed|outage|queue|retry|local|stop|versions|foreign] [<other blender.exe>]
 
 <nas folder> needs a mapped drive letter, for example Z:\\_RenderMesh_test. The
 test writes only to a new subfolder of it and to a new subfolder of <local
@@ -14,12 +14,19 @@ Blender writes its temporary files there and not to the Windows TEMP folder.
 "stop" closes the work of a computer in the middle of a long frame ("pause",
 "stop all --now") and checks that Blender ends at once and no frame counts as failed.
 "versions" needs a second Blender version for the second node.
+"foreign" (Mac only) renders a project of a Windows computer, whose files have drive
+letters, \\\\server\\share paths and backslashes; also when Windows submitted it.
+
+On a Mac, <nas folder> is a folder of a mounted share below /Volumes. A development
+build can also use a folder of a local disk; set RENDERMESH_TEST_SHARES to
+"<folder>=<server>/<share>" for that, for example "/tmp/nas=nas/media".
 Two isolated nodes run on this computer: one selects the library with
 the drive letter, the other one with \\\\server\\share. They use their own data
 folders, ports and matching ID. The three parts can run at the same time.
 """
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import random
@@ -53,7 +60,12 @@ def free_port():
         return probe.getsockname()[1]
 
 
+MAC = sys.platform == 'darwin'
+
+
 def network_form(path):
+    if MAC:
+        return os.path.abspath(path)
     drive, rest = os.path.splitdrive(os.path.abspath(path))
     if drive.startswith('\\\\'):
         return drive + rest
@@ -61,6 +73,23 @@ def network_form(path):
     if ctypes.WinDLL('mpr').WNetGetConnectionW(drive, buffer, ctypes.byref(size)):
         raise SystemExit(f'{drive} is not a mapped network drive')
     return buffer.value.rstrip('\\') + rest
+
+
+def server_form(path):
+    """The address of a server file as other computers would write it."""
+    if not MAC:
+        return network_form(path)
+    path = os.path.abspath(path)
+    for entry in filter(None, os.environ.get('RENDERMESH_TEST_SHARES', '').split(';')):
+        folder, share = entry.split('=')
+        if path.startswith(folder + '/'):
+            return '\\\\' + share.replace('/', '\\') + path[len(folder):].replace('/', '\\')
+    for line in subprocess.run(['mount'], capture_output=True, text=True).stdout.splitlines():
+        source, _, rest = line.partition(' on ')
+        folder = rest.rpartition(' (')[0]
+        if source.startswith('//') and path.startswith(folder + '/'):
+            return 'smb:' + source + path[len(folder):]
+    raise SystemExit(f'{path} is not on a mounted share')
 
 
 def read_png(path):
@@ -154,6 +183,8 @@ class Node:
     def start(self, temp):
         # Developer builds then ignore the mouse and keyboard of this computer.
         environment = dict(os.environ, TEMP=temp, TMP=temp, RENDERMESH_TEST_IDLE='1')
+        if MAC:
+            environment['TMPDIR'] = temp + '/'
         self.process = subprocess.Popen(
             [self.exe, 'serve', '--data-dir', self.data], env=environment,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -214,11 +245,14 @@ class Farm:
         check(self.origin.run('storage')['storage_mode'] == 'local',
               'settings of an earlier release start in local mode')
         first = self.origin.run('storage', 'nas', self.library)
-        second = self.worker.run('storage', 'nas', network_form(self.library))
+        second = self.worker.run('storage', 'nas', server_form(self.library))
         check(first['library']['id'] == second['library']['id'],
               'drive letter and UNC path open the same library',
               [first['library'], second['library']])
-        check(first['library']['path'].startswith('\\\\'), 'the drive letter is stored as UNC path',
+        check(first['library']['path'] == network_form(self.library) if MAC
+              else first['library']['path'].startswith('\\\\'),
+              'the drive letter is stored as UNC path' if not MAC
+              else 'the server address became the folder of the mounted share',
               first['library']['path'])
         deadline = time.time() + 40
         while True:
@@ -266,7 +300,7 @@ class Farm:
             capture_output=True, timeout=300)
         if b'VARIANT_OK' not in result.stdout:
             raise SystemExit('FAILED: variant ' + name + '\n' +
-                             result.stdout.decode('utf-8', 'replace')[-2000:])
+                             (result.stdout + result.stderr).decode('utf-8', 'replace')[-2000:])
         return target
 
     def add(self, project, name, frames, test):
@@ -549,6 +583,10 @@ def part_stop(farm):
         return {row['node'] for row in rows if row['state'] == 'rendering'} == set(names)
 
     def blenders(node):
+        if MAC:
+            text = subprocess.run(['ps', '-Axo', 'command='], capture_output=True).stdout
+            return sum('--background' in line and node.data + os.sep in line
+                       for line in text.decode('utf-8', 'replace').splitlines())
         text = subprocess.run(
             ['powershell', '-NoProfile', '-Command', 'Get-CimInstance Win32_Process -Filter '
              '"name=\'blender.exe\'" | ForEach-Object CommandLine'],
@@ -640,6 +678,93 @@ def part_versions(farm):
     check(farm.job(key)['stage'] == 'ready', 'a missing sound file does not stop the submission')
 
 
+def part_foreign(farm):
+    """A Mac opens the files that a Windows project names on the server."""
+    share = next(entry.split('=')[0] for entry in
+                 os.environ['RENDERMESH_TEST_SHARES'].split(';'))
+    below = os.path.relpath(farm.nas, share).replace('/', '\\')
+    server = server_form(farm.nas)
+    # Red stays relative, but with backslashes. The linked file has an address.
+    windows = farm.variant('windows.blend', f"""
+def named(text): return next(value for value in bpy.data.images if text in value.filepath)
+named('red.png').filepath = '//tex\\\\red.png'
+named('green.png').filepath = {'Z:' + chr(92) + below + chr(92) + 'shared' + chr(92) + 'green.png'!r}
+named('blue.png').pack()
+bpy.data.libraries[0].filepath = {server + chr(92) + 'shared' + chr(92) + 'char.blend'!r}
+strips = scene.sequence_editor_create()
+strips = strips.strips if hasattr(strips, 'strips') else strips.sequences
+strip = strips.new_image('Strip', {os.path.join(farm.nas, 'shared', 'green.png')!r}, 1, 1)
+strip.directory = {server + chr(92) + 'shared' + chr(92)!r}
+strip.mute = True
+scene.render.use_sequencer = False
+scene.render.filepath = {'Z:' + chr(92) + below + chr(92) + 'render' + chr(92) + 'shot_####'!r}
+""")
+    result = farm.origin.run('submit', windows, '--name', 'windows', '--wait')
+    job = result['job']
+    check(job['stage'] == 'ready', 'the Windows project is ready', result)
+    with open(os.path.join(farm.library, 'jobs', job['id'], 'project.json'),
+              encoding='utf-8') as handle:
+        manifest = json.load(handle)
+    references = [row['ref'] for row in manifest['assets']]
+    check(all(ref.startswith(('library://', 'share://')) for ref in references) and
+          sum(ref.endswith(('red.png', 'green.png', 'char.blend', 'yellow.png'))
+              for ref in references) >= 4, 'its files on the NAS are used in place', references)
+    # Other computers must be able to open every path of the stored copy.
+    stored = os.path.join(farm.library, 'jobs', job['id'], 'windows.blend')
+    text = subprocess.run(
+        [farm.blender, '--background', stored, '--python-expr',
+         'import bpy, json\nprint("PATHS " + json.dumps(bpy.utils.blend_paths(absolute=False, '
+         'packed=False, local=True)))'], capture_output=True, timeout=120).stdout.decode()
+    paths = json.loads(next(row for row in text.splitlines() if row.startswith('PATHS '))[6:])
+    check(paths and all(path.startswith('//') and '\\' not in path for path in paths),
+          'the stored copy has only relative paths', paths)
+    farm.test(job['id'], 4)
+    farm.origin.run('start', job['id'])
+    job = farm.wait(job['id'], {'completed', 'failed'})
+    check(job['stage'] == 'completed', 'the job is complete', job)
+    for frame in job['frames']:
+        check_picture(frame['output'])
+    check('NAS-WORKER' in {frame['node'] for frame in job['frames']},
+          'the second computer rendered too', job)
+    # The copy that Windows stores keeps the address of a file on another share.
+    key = farm.submit('from windows')['id']
+    folder = os.path.join(farm.library, 'jobs', key)
+    changed = subprocess.run(
+        [farm.blender, '--background', os.path.join(folder, 'shot.blend'), '--python-expr',
+         f"import bpy\nnext(value for value in bpy.data.images if 'green.png' in value.filepath)"
+         f".filepath = {server + chr(92) + 'shared' + chr(92) + 'green.png'!r}\n"
+         'bpy.ops.wm.save_mainfile()'], capture_output=True, timeout=120)
+    check(changed.returncode == 0, 'the stored copy now names the server', changed.stdout[-500:])
+    # The submitter knows the file by its size and time: describe the new copy.
+    path, stamp = os.path.join(folder, 'project.json'), os.stat(os.path.join(folder, 'shot.blend'))
+    with open(path, encoding='utf-8') as handle:
+        manifest = json.load(handle)
+    for row in manifest['assets']:
+        if row['ref'].endswith('/shot.blend') and row['ref'].startswith('library://'):
+            row['size'] = stamp.st_size
+            row['modified'] = stamp.st_mtime_ns // 100 + 116444736000000000
+    text = json.dumps(manifest, ensure_ascii=False)
+    farm.origin.stop()
+    with open(path, 'w', encoding='utf-8') as handle:
+        handle.write(text)
+    for name in glob.glob(os.path.join(farm.origin.data, 'jobdb', key + '.json')):
+        with open(name, encoding='utf-8') as handle:
+            record = json.load(handle)
+        if 'project_hash' in record:
+            record['project_hash'] = hashlib.sha256(text.encode()).hexdigest()
+            with open(name, 'w', encoding='utf-8') as handle:
+                json.dump(record, handle)
+    farm.origin.start(farm.temp)
+    wait_until(lambda: farm.origin.run('storage')['library']['state'] == 'online' and any(
+        row['library_ready'] for row in farm.origin.run('status')['peers']), 'the farm is back')
+    farm.test(key, 4)
+    farm.origin.run('start', key)
+    job = farm.wait(key, {'completed', 'failed'})
+    check(job['stage'] == 'completed', 'a Mac renders the project that Windows stored', job)
+    for frame in job['frames']:
+        check_picture(frame['output'])
+
+
 def part_outage(farm):
     key = farm.submit('outage')['id']
     farm.test(key, 12)
@@ -712,7 +837,8 @@ def main():
             part_queue(farm, '--reproduce' in sys.argv)
         else:
             {'main': part_main, 'changed': part_changed, 'outage': part_outage,
-             'retry': part_retry, 'local': part_local, 'stop': part_stop, 'versions': part_versions}[part](farm)
+             'retry': part_retry, 'local': part_local, 'stop': part_stop, 'versions': part_versions,
+             'foreign': part_foreign}[part](farm)
         print(f'NAS_LIBRARY_OK {part}', flush=True)
         done = True
     except BaseException:

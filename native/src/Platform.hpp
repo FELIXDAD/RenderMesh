@@ -71,6 +71,9 @@ std::string HashSha256(const std::string* key, std::string_view value);
 std::tm LocalTime(std::time_t value);
 bool ProcessIsRunning(uint32_t processId);
 uint32_t CurrentProcessId();
+// The folder in which the user sees the program: that of the EXE, or on macOS
+// the one that contains RenderMesh.app.
+fs::path ProgramFolder();
 // docs/CLI.md, which every build contains.
 std::string EmbeddedManual();
 std::string ComputerName();

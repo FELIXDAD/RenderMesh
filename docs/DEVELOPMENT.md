@@ -137,8 +137,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native\package.ps1
 ```bash
 native/mac/build.sh              # native/build/mac/Release/RenderMesh.app
 native/mac/build.sh --dev-tools  # Release-dev，含内置自检
-native/mac/build.sh --dist       # 另外生成 dist/RenderMesh-macOS-arm64-<版本>.zip
+native/mac/build.sh --dist       # 另外生成 dist/<版本>/RenderMesh.dmg
 ```
+
+安装包的名字固定是 `RenderMesh.dmg`，上传到同一个 Release，`releases/latest/download/RenderMesh.dmg` 始终指向最新的正式版。`docs/CLI.md` 由 `mac/Makefile` 链接进程序，`-help` 直接显示它。
 
 默认使用 ad hoc 签名。有 Developer ID 证书时设置 `RENDERMESH_SIGN_IDENTITY`，脚本会启用 hardened runtime 和时间戳；公证需要另行使用 `notarytool` 提交。
 
@@ -146,15 +148,25 @@ native/mac/build.sh --dist       # 另外生成 dist/RenderMesh-macOS-arm64-<版
 
 ```bash
 app=native/build/mac/Release-dev/RenderMesh.app/Contents/MacOS/RenderMesh
-$app --self-test                                            # 核心自检与平台层自检
+RENDERMESH_TEST_IDLE=1 $app --self-test                     # 核心、NAS 模式与平台层自检，约 2 分钟
 python3 native/test-cli-import.py $app <Blender.app>/Contents/MacOS/Blender
 python3 native/test-mac-farm.py $app <Blender.app> render   # 双节点真实渲染
 python3 native/test-mac-farm.py $app <Blender.app> recovery # 恢复使用、节点崩溃
 ```
 
+NAS 模式用 `native/test-nas-library.py`。有真实的 NAS 时，把第三个参数写成已连接的共享里的文件夹；没有 NAS 时，开发版可以把本机文件夹当作共享：
+
+```bash
+mkdir -p /tmp/nas/Work /tmp/nas-local
+export RENDERMESH_TEST_SHARES=/tmp/nas=nas/media     # <文件夹>=<服务器>/<共享>，多个用 ; 分隔
+python3 native/test-nas-library.py $app <Blender.app>/Contents/MacOS/Blender /tmp/nas/Work /tmp/nas-local main
+```
+
+最后一个参数是测试项：`main`、`changed`、`queue`、`retry`、`local`、`stop`、`outage`，以及只在 Mac 上有的 `foreign`（Windows 工程里的盘符和 `\\服务器\共享` 路径）。
+
 `test-mac-farm.py` 使用临时数据目录、随机端口和随机匹配 ID，不会加入真实集群。两个场景互不依赖，可以同时运行。第一次使用 Cycles GPU 前先在 Blender 中渲染一帧，等 Metal 内核编译完成。
 
-开发版支持 `RENDERMESH_TEST_IDLE_SECONDS`（秒数或文件路径）、`RENDERMESH_TEST_CPU`、`RENDERMESH_TEST_LOGIN` 和 `--open-view`，用于自动化检查；发布版不包含这些入口。
+开发版支持 `RENDERMESH_TEST_IDLE_SECONDS`（秒数或文件路径）、`RENDERMESH_TEST_IDLE`、`RENDERMESH_TEST_SHARES`、`RENDERMESH_TEST_CPU`、`RENDERMESH_TEST_LOGIN` 和 `--open-view`，用于自动化检查；发布版不包含这些入口。
 
 ### 在 Mac 上检查 Windows 目标
 

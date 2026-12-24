@@ -3,7 +3,7 @@
 #
 # Usage: native/mac/build.sh [--debug] [--dev-tools] [--no-sign] [--dist]
 #   --dev-tools  adds the built-in self-tests (RenderMesh --self-test)
-#   --dist       also writes dist/RenderMesh-macOS-arm64-<version>.zip
+#   --dist       also writes dist/<version>/RenderMesh.dmg
 #
 # Needs the Xcode Command Line Tools with a macOS 26 or 27 SDK. The program is
 # signed ad hoc unless RENDERMESH_SIGN_IDENTITY names a certificate.
@@ -78,15 +78,16 @@ fi
 echo "native/$application ($version)"
 
 if [ "$dist" = 1 ]; then
-    mkdir -p "$repository/dist"
-    archive="$repository/dist/RenderMesh-macOS-arm64-$version.zip"
+    # The name has no version, so the download address never changes.
+    mkdir -p "$repository/dist/$version"
+    image="$repository/dist/$version/RenderMesh.dmg"
     stage="$(mktemp -d)"
     trap 'rm -rf "$stage"' EXIT
-    ditto "$application" "$stage/RenderMesh/RenderMesh.app"
-    cp "$repository/QUICKSTART-macOS-zh-CN.txt" "$repository/LICENSE" \
-        "$repository/THIRD_PARTY_NOTICES.md" "$stage/RenderMesh/"
-    rm -f "$archive"
-    ditto -c -k --norsrc --keepParent "$stage/RenderMesh" "$archive"
-    echo "dist/$(basename "$archive")"
-    shasum -a 256 "$archive" | awk '{print "SHA-256 " $1}'
+    ditto "$application" "$stage/RenderMesh.app"
+    ln -s /Applications "$stage/Applications"
+    cp "$repository/QUICKSTART-macOS-zh-CN.txt" "$stage/使用说明.txt"
+    rm -f "$image"
+    hdiutil create -quiet -volname RenderMesh -srcfolder "$stage" -fs HFS+ -format UDZO "$image"
+    echo "dist/$version/$(basename "$image")"
+    shasum -a 256 "$image" | awk '{print "SHA-256 " $1}'
 fi

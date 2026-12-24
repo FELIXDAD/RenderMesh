@@ -1062,6 +1062,7 @@ def check_nas_project():
     if version != options['version']:
         check_other_version(version)
     if os.sep == '/':
+        use_shares(options)
         open_mounted_files()
     # Blender renders missing files as pink surfaces without an error. Every
     # file must be readable on this computer, except those the user accepted.

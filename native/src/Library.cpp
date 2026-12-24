@@ -439,7 +439,7 @@ CompanyDefaults ParseCompanyDefaults(std::string_view text) {
 }
 
 CompanyDefaults ReadCompanyDefaults() {
-    const fs::path path = ExecutableDirectory() / kCompanyFileName;
+    const fs::path path = ProgramFolder() / kCompanyFileName;
     std::string text;
     SystemError code = kNoSystemError;
     if (ReadSmallFile(path, text, code)) return ParseCompanyDefaults(text);
