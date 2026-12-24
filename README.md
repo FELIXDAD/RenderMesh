@@ -8,9 +8,9 @@
 
 RenderMesh 把动画分成多个帧任务，交给其他电脑渲染，再把图像收回提交电脑。每台电脑都可以提交任务，也可以提供算力。无需部署中心服务器。
 
-原生 C++ 桌面程序，正式版 **0.3.0**，预发布版 **0.3.0-nas.3**。Windows x64 EXE 约 2 MB，解压后即可运行。RenderMesh 本身不需要 Python 或 .NET；渲染需要单独安装 Blender。
+原生 C++ 桌面程序，正式版 **0.3.0**，预发布版 **0.3.0-nas.4**。Windows x64 EXE 约 2 MB，解压后即可运行。RenderMesh 本身不需要 Python 或 .NET；渲染需要单独安装 Blender。
 
-[下载正式版](https://github.com/FELIXDAD/RenderMesh/releases/latest) · [下载预发布版（公司 NAS 模式）](https://github.com/FELIXDAD/RenderMesh/releases/tag/v0.3.0-nas.3) · [使用指南](docs/USER_GUIDE.md) · [命令行](docs/CLI.md) · [从源码构建](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/FELIXDAD/RenderMesh/issues)
+[下载正式版](https://github.com/FELIXDAD/RenderMesh/releases/latest) · [下载预发布版（公司 NAS 模式）](https://github.com/FELIXDAD/RenderMesh/releases/tag/v0.3.0-nas.4) · [使用指南](docs/USER_GUIDE.md) · [命令行](docs/CLI.md) · [从源码构建](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/FELIXDAD/RenderMesh/issues)
 
 本页和文档描述预发布版。公司 NAS 模式、完整的命令行和 `-help` 手册只在预发布版里，正式版没有。
 
@@ -42,13 +42,13 @@ RenderMesh 把动画分成多个帧任务，交给其他电脑渲染，再把图
 
 ## 第一次渲染
 
-1. 下载 [正式版](https://github.com/FELIXDAD/RenderMesh/releases/latest) 或 [预发布版](https://github.com/FELIXDAD/RenderMesh/releases/tag/v0.3.0-nas.3) 的 ZIP，在每台电脑解压并运行 `RenderMesh.exe`。
+1. 下载 [正式版](https://github.com/FELIXDAD/RenderMesh/releases/latest) 或 [预发布版](https://github.com/FELIXDAD/RenderMesh/releases/tag/v0.3.0-nas.4) 的 ZIP，在每台电脑解压并运行 `RenderMesh.exe`。
 2. 安装 Blender。在设置页确认其可执行文件路径；自定义安装位置可用“手动指定…”选择。
 3. 给各台电脑设置相同的六位匹配 ID。确认它们出现在服务器列表中。
 4. 在提供算力的电脑上开启“共享本机算力”，等待电脑达到空闲时间。
 5. 在提交电脑的“渲染任务”页添加 `.blend`。检查素材警告，等待工程同步。
 6. 选择渲染配置、帧范围、每包帧数和测试帧。先完成测试帧。
-7. 检查测试输出。任务显示“测试完成”后，右键选择“全速渲染”。
+7. 检查测试输出。任务显示“待全速渲染”后，右键选择“全速渲染”；不需要看测试图时，在第 6 步勾选自动全速渲染。
 
 提交电脑负责调度和收集结果，渲染期间保持运行。没有可用的远端工作电脑时，任务可以使用本机渲染。完整步骤、输出位置和排错方法见 [使用指南](docs/USER_GUIDE.md)。
 

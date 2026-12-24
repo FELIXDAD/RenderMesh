@@ -16,11 +16,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "RenderMesh"
       VALUE "FileDescription", "RenderMesh Blender 分布式渲染农场"
-      VALUE "FileVersion", "0.3.0-nas.3"
+      VALUE "FileVersion", "0.3.0-nas.4"
       VALUE "InternalName", "RenderMesh.exe"
       VALUE "OriginalFilename", "RenderMesh.exe"
       VALUE "ProductName", "RenderMesh"
-      VALUE "ProductVersion", "0.3.0-nas.3"
+      VALUE "ProductVersion", "0.3.0-nas.4"
     END
   END
   BLOCK "VarFileInfo"

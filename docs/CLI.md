@@ -1,6 +1,6 @@
 # 命令行指南
 
-适用于 RenderMesh 0.3.0-nas.3。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
+适用于 RenderMesh 0.3.0-nas.4。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
 
 这份手册已经编进程序，不用联网：`RenderMesh.exe -help` 显示全文，`RenderMesh.exe submit -help` 只看一个命令。
 
@@ -100,34 +100,50 @@ if ($LASTEXITCODE -ne 0) { throw "渲染没有完成，见流程四" }
 .\RenderMesh.exe output $jobId | Out-Host
 ```
 
+`test` 之后任务停在 `test_completed`，**没有人执行 `start` 就不会继续**，等多久都一样。不需要人看测试图时，用 `--then-start` 代替上面的 `test` 和 `start`。测试帧全部成功后，RenderMesh 自己开始渲染全部帧，提交任务的脚本或终端关掉了也不影响：
+
+```powershell
+$unattended = (.\RenderMesh.exe submit "\\nas\media\Projects\shot010\shot.blend" --name unattended --wait --json | ConvertFrom-Json).job.id
+.\RenderMesh.exe test $unattended --frames 1-6 --test-frames 1 --then-start | Out-Host
+.\RenderMesh.exe wait $unattended | Out-Host
+```
+
 本地模式的步骤完全相同，只是不写 `--output`：成片写到工程自己设置的输出位置。
 
 ## 流程三：批量提交一个文件夹
 
-逐个提交，测试帧成功的才开始正式渲染。任务会排队，不必等前一个完成：
+逐个提交，测试帧成功的自动开始正式渲染。任务会排队，不必等前一个完成；提交完就可以关掉终端：
 
 ```powershell
 foreach ($file in Get-ChildItem "\\nas\media\Projects\batch" -Filter *.blend) {
     $job = .\RenderMesh.exe submit $file.FullName --wait --json | ConvertFrom-Json
     if (-not $job.ok) { Write-Warning "$($file.Name): $($job.error)"; continue }
-    $test = .\RenderMesh.exe test $job.job.id --wait --timeout 1800 --json | ConvertFrom-Json
+    $test = .\RenderMesh.exe test $job.job.id --then-start --json | ConvertFrom-Json
     if (-not $test.ok) { Write-Warning "$($file.Name): $($test.error)"; continue }
-    $start = .\RenderMesh.exe start $job.job.id --json | ConvertFrom-Json
-    "$($file.Name) -> $($start.job.id) $($start.job.stage)"
+    "$($file.Name) -> $($test.job.id) $($test.job.stage)"
 }
 ```
 
-等全部任务结束，再列出结果：
+要等全部任务结束再列出结果时：
 
 ```powershell
 $jobs = (.\RenderMesh.exe jobs --json | ConvertFrom-Json).jobs
-foreach ($job in $jobs | Where-Object stage -eq 'rendering') { .\RenderMesh.exe wait $job.id | Out-Host }
+foreach ($job in $jobs | Where-Object stage -in 'testing', 'rendering') { .\RenderMesh.exe wait $job.id | Out-Host }
 (.\RenderMesh.exe jobs --json | ConvertFrom-Json).jobs | Format-Table name, stage, frames_completed, frames_failed | Out-Host
 ```
 
 ## 流程四：排查失败帧
 
-列出失败帧和原因，再看其中一帧的 Blender 日志：
+失败的帧不用马上处理。其余的帧都渲染完以后，RenderMesh 自动把失败的帧重新渲染，每帧最多 3 次，并优先换一台电脑。3 次都不成功，帧才变成 `failed`，任务才变成 `failed` 或 `test_failed`。提交时的素材被人修改是例外：重试没有意义，任务直接停下。
+
+每次重试和最后的失败都写进提交电脑的日志 `%LOCALAPPDATA%\RenderMesh\logs\RenderMesh-<日期>.log`，包括任务、帧号、电脑和原因：
+
+```text
+[WARN] failed frame is rendered again; job=…; frame=12; try=1 of 3; node=RENDER-02; error=…
+[ERROR] frame failed; job=…; frame=12; automatic retries=3; node=RENDER-03; error=…
+```
+
+任务已经 `failed` 时，列出失败帧和原因，再看其中一帧的 Blender 日志：
 
 <!-- check: failed-job -->
 ```powershell
@@ -165,7 +181,7 @@ $failed | Format-Table frame, node, error -Wrap | Out-Host
 | `offline` | 离线，或 RenderMesh 没有运行 | 打开那台电脑上的 RenderMesh |
 | `unavailable` | 没有共享、没有 Blender、没有连上同一个 NAS 共享库 | 按说明在那台电脑上处理，之后自动继续 |
 | `not_ready` | 还没有确认能读取工程 | 看说明，处理后用 `workers <任务 ID> --retry <电脑>` |
-| `retry_later` | 刚才连接失败 | 几秒后自动重试 |
+| `retry_later` | 刚才连接失败，或剩下的帧刚在这台电脑上渲染失败 | 自动重试；渲染失败的帧先换其他电脑，10 分钟内没有电脑接手才回到这一台 |
 | `rejected` | 这台电脑渲染不了这个任务，说明里有原因 | 10 分钟后自动重试。处理好以后用 `workers <任务 ID> --retry <电脑>` 立即重试，或用 `--remove` 移出 |
 
 一个任务在等待时，不影响排在它后面的任务。测试帧会等参与的电脑来渲染；不想等时，把参与的电脑全部移出，由提交电脑自己渲染，之后再加回：
@@ -282,10 +298,11 @@ priority <job-id> high|normal
 
 ```text
 test <job-id> [--frames <first>-<last>] [--step <n>] [--package <n>]
-              [--test-frames <list>] [--output <folder>] [--wait] [--timeout <seconds>]
+              [--test-frames <list>] [--output <folder>] [--then-start]
+              [--wait] [--timeout <seconds>]
 ```
 
-设置帧范围并渲染测试帧。任务处于 `ready` 时使用。
+设置帧范围并渲染测试帧。任务处于 `ready` 时使用。测试帧完成后任务停在 `test_completed`，等你执行 `start`；写了 `--then-start` 就不停。
 
 | 参数 | 含义 | 默认值 |
 | --- | --- | --- |
@@ -294,7 +311,8 @@ test <job-id> [--frames <first>-<last>] [--step <n>] [--package <n>]
 | `--package <n>` | 一次派给一台电脑的帧数，1–20。同一包只打开一次工程，数值大一些可以减少从 NAS 读取的次数 | 5 |
 | `--test-frames <list>` | 先渲染的帧，例如 `"1,50,100"` 或 `1-3`。在 PowerShell 里，带逗号的列表要加引号 | 第一帧 |
 | `--output <folder>` | 仅 NAS 模式。成片放在这个文件夹里新建的任务文件夹中 | `storage` 里的默认输出位置 |
-| `--wait` | 等测试帧渲染完。有测试帧失败时退出码为 1 | 立即返回 |
+| `--then-start` | 测试帧全部成功后自动渲染全部帧。由 RenderMesh 执行，不需要命令或脚本一直等着 | 停在 `test_completed` |
+| `--wait` | 等测试帧渲染完；和 `--then-start` 一起用时等到任务结束。有帧失败时退出码为 1 | 立即返回 |
 | `--timeout <seconds>` | 最多等多久。超时后任务继续 | 不限时间 |
 
 ```powershell
@@ -309,7 +327,7 @@ stop <job-id>
 resume <job-id> [--wait] [--timeout <seconds>]
 ```
 
-`start` 在任务处于 `test_completed` 时渲染全部帧。`stop` 等正在渲染的那一帧完成后停止，已完成的帧保留。`resume` 渲染被停止的帧。`--wait` 等到任务结束，全部完成时退出码为 0。
+`start` 在任务处于 `test_completed` 时渲染全部帧。任务还在 `testing` 时也可以执行，测试帧全部成功后自动开始，效果和 `test --then-start` 相同。`stop` 等正在渲染的那一帧完成后停止，已完成的帧保留。`resume` 渲染被停止的帧。`--wait` 等到任务结束，全部完成时退出码为 0。
 
 NAS 模式下，如果原工程在提交后又保存过，`start` 会给出 `notice` 提示；任务仍渲染提交时的版本。
 
@@ -355,7 +373,7 @@ output <job-id>
 retry <job-id> [--frame <n>] [--wait] [--timeout <seconds>]
 ```
 
-重新渲染全部失败帧，或只重试一帧。`--frame` 和 `--wait` 一起用时，退出码只看这一帧的结果。示例见[流程四](#流程四排查失败帧)。
+重新渲染全部失败帧，或只重试一帧。这些帧已经自动重试过 3 次，先看原因再执行；执行后重新获得 3 次自动重试。`--frame` 和 `--wait` 一起用时，退出码只看这一帧的结果。示例见[流程四](#流程四排查失败帧)。
 
 ### save、delete：另存和删除
 
@@ -496,7 +514,7 @@ update install
 
 `update` 在同组电脑上查找更新的版本。`update install` 下载、校验、替换程序并按原来的方式重新启动，数据目录和 `serve` 方式不变；新版本启动失败会自动换回旧版本。安装前先让本机的渲染停下来。
 
-带后缀的版本（例如 `0.3.0-nas.3`）不参与局域网更新，要手动替换程序文件。
+带后缀的版本（例如 `0.3.0-nas.4`）不参与局域网更新，要手动替换程序文件。
 
 ```powershell
 .\RenderMesh.exe update | Out-Host
@@ -544,10 +562,11 @@ update install
 | `frame_first`、`frame_last`、`package_size`、`test_frames` | 帧范围、每包帧数、测试帧 |
 | `frames_total`、`frames_completed`、`frames_failed`、`frames_active`、`frames_stopped` | 各状态的帧数 |
 | `render_engine`、`version`、`output_format` | 渲染引擎、Blender 版本、输出格式 |
+| `start_after_test` | 测试帧全部成功后是否自动渲染全部帧 |
 | `waiting` | 已经开始的任务为什么没有帧在渲染；正在渲染或不需要等待时为空 |
 | `created_at`、`finished_at` | 创建和结束时间 |
 | `transfers` | 参与的电脑：`node_id`、`node_name`、`state`、`error` |
-| `frames` | 只在 `job` 命令里：`frame`、`state`、`node`、`error`、`started_at`、`ended_at`、`output`、`artifacts` |
+| `frames` | 只在 `job` 命令里：`frame`、`state`、`node`、`error`、`retries`（失败后自动重试了几次）、`started_at`、`ended_at`、`output`、`artifacts` |
 
 ### 任务和帧状态
 
@@ -555,7 +574,7 @@ update install
 uploading → ready → testing → test_completed → rendering → completed
 ```
 
-出错时进入 `upload_failed`、`test_failed` 或 `failed`，停止后进入 `stopped`。帧状态有 `pending`、`dispatching`、`queued`、`rendering`、`completed`、`failed` 和 `stopped`。
+`test_completed` 要等人执行 `start`，除非用了 `--then-start`。出错时进入 `upload_failed`、`test_failed` 或 `failed`，停止后进入 `stopped`。帧状态有 `pending`、`dispatching`、`queued`、`rendering`、`completed`、`failed` 和 `stopped`。
 
 NAS 断开时任务保持原来的状态，帧停在 `pending`，恢复后自动继续。`storage` 的 `library.state` 有 `checking`（正在连接）、`online`、`offline`（NAS 或网络不可用）、`missing`（NAS 正常，但共享库文件夹被移动或改名）、`read_only`、`low_space`（不足 1 GB）和 `wrong_library`（那里换成了另一个共享库），`message` 是中文说明。
 
@@ -577,13 +596,15 @@ NAS 断开时任务保持原来的状态，帧停在 `pending`，恢复后自动
 | 提示命令需要一个参数，但参数看起来没写错 | 带逗号的列表没有加引号，PowerShell 把它拆成了几个参数。写成 `--test-frames "1,50,100"` |
 | 中文显示为乱码 | 先执行 `[Console]::OutputEncoding = [Text.UTF8Encoding]::new()` |
 | `工程尚未在所有参与电脑上传完成` | 用 `wait` 等到 `ready`；某台电脑一直失败时用 `workers --remove` 移出 |
-| `只有测试完成的任务才能开始全速渲染` | 先执行 `test --wait` |
+| 任务一直停在 `test_completed`，只渲染了测试帧 | 正常状态，在等 `start`。不需要确认时，用 `test --then-start` |
+| `测试帧全部成功后才能开始全速渲染` | 先执行 `test`。测试帧失败时，处理原因后执行 `retry` |
 | `手动帧范围不能超出工程检测范围` | 在 Blender 里改帧范围，保存后重新提交 |
 | `所选位置在本机硬盘上，其他电脑读不到` | NAS 共享库和输出位置要选 NAS 上的文件夹 |
 | `Windows 还没有登录这台 NAS` | 在资源管理器里打开该共享并登录，勾选记住凭据；`serve` 要用同一个 Windows 账号运行 |
 | `素材在提交后被修改` | 有人改了 NAS 上的素材，任务停下以免前后帧不一致。放回原文件（保留原来的修改时间）后 `retry`，或重新提交 |
 | 帧一直是 `pending` | 看 `job` 的 `Waiting:` 和 `workers`，按[流程五](#流程五任务不动时怎么恢复)处理 |
 | `本机的 Blender … 渲染不了这个 Blender … 工程` | 那台电脑的 Blender 版本不同，而且打不开工程，或缺少工程用到的节点、渲染引擎。其他电脑会继续渲染。给它装上工程所用的版本后运行 `workers <任务 ID> --retry <电脑>`，或用 `--remove` 移出 |
+| `本机的 Blender 无法启动` | 那台电脑的 Blender 损坏或缺少系统组件。其他电脑会继续渲染。在那台电脑上打开一次 Blender 确认，修好后运行 `workers <任务 ID> --retry <电脑>` |
 | `Blender 版本和工程不同，而且该电脑的 RenderMesh 较旧` | 把那台电脑更新到 0.3.0-nas.3 或更高版本。旧版本只接受与工程相同的 Blender |
 | `本机正在渲染`（更新时） | 等当前任务包完成，或先 `stop` 任务 |
 

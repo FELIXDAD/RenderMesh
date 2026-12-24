@@ -33,6 +33,10 @@ std::optional<std::string> DirectedBroadcastAddress(
 namespace {
 
 constexpr auto kPeerTimeout = std::chrono::seconds(8);
+// New tries of a failed frame before the failure is final.
+constexpr int kAutoRetries = 3;
+// How long a failed frame waits for a computer other than the one it failed on.
+constexpr auto kPreferOthers = std::chrono::minutes(10);
 constexpr uint64_t kMaxTransferBytes = 100ull * 1024 * 1024 * 1024;
 constexpr uint64_t kMaxUpdateBytes = 128ull * 1024 * 1024;
 constexpr size_t kProjectUploadChunkBytes = 8ull * 1024 * 1024;
@@ -490,6 +494,26 @@ std::string HeaderDisplayText(std::string value, size_t limit = 256) {
         return ch < 0x20 || ch == 0x7f;
     }), value.end());
     return value;
+}
+
+// The part of a render error that explains it: the last line that names an
+// error. The whole text can be a Python traceback and the end of a Blender log.
+std::string LogExcerpt(const std::string& error) {
+    const size_t mark = error.rfind("Error: ");
+    if (mark == std::string::npos) return HeaderDisplayText(error, 500);
+    const size_t before = error.rfind('\n', mark);
+    const size_t start = before == std::string::npos ? 0 : before + 1;
+    return HeaderDisplayText(
+        error.substr(start, std::min(error.find('\n', mark), error.size()) - start), 500);
+}
+
+// Somebody asked for a new try, so the frame gets all automatic tries again.
+void ForgetFailures(FrameTask& frame) {
+    frame.autoRetries = 0;
+    frame.keepFailed = false;
+    frame.failedNodeId.clear();
+    frame.othersUntil = {};
+    frame.retryAt = {};
 }
 
 std::string ResolveBlendNameToken(std::string pattern, const RenderJob& job) {
@@ -1908,6 +1932,7 @@ json JobJson(const RenderJob& job, bool withFrames) {
         {"version", job.softwareVersion}, {"render_engine", job.renderEngine},
         {"output_format", job.outputFormat}, {"priority", job.priority},
         {"package_size", job.packageSize}, {"test_frames", job.testFrames},
+        {"start_after_test", job.startAfterTest},
         {"frame_first", job.frames.empty() ? 0 : job.frames.front().frame},
         {"frame_last", job.frames.empty() ? 0 : job.frames.back().frame},
         {"frames_total", job.frames.size()}, {"frames_completed", completed},
@@ -1927,6 +1952,7 @@ json JobJson(const RenderJob& job, bool withFrames) {
             frames.push_back({
                 {"frame", frame.frame}, {"state", TaskStateName(frame.state)},
                 {"node", frame.assignedNodeName}, {"error", frame.error},
+                {"retries", frame.autoRetries},
                 {"started_at", UnixMilliseconds(frame.startedAt)},
                 {"ended_at", UnixMilliseconds(frame.endedAt)},
                 {"output", WideToUtf8(frame.output.wstring())},
@@ -2457,7 +2483,10 @@ struct NodeApp::Impl {
             }
             const auto now = std::chrono::steady_clock::now();
             const std::string node = frame->assignedNodeId;
-            auto requeue = [&](std::chrono::seconds pause) {
+            auto requeue = [&](std::chrono::seconds pause, bool failed) {
+                // Only failures count; a computer that is used again or a NAS
+                // that is away says nothing about the frame.
+                if (!failed) frame->dispatchAttempts = std::max(0, frame->dispatchAttempts - 1);
                 frame->state = TaskState::Pending;
                 frame->error = result.error;
                 frame->assignedNodeId.clear();
@@ -2482,6 +2511,11 @@ struct NodeApp::Impl {
                 result.outcome = LibraryOutcome::Failed;
                 result.transient = true;
             }
+            // Up to 0.3.0-nas.3, a computer whose Blender does not start reported
+            // failed frames. It was free again at once and failed the whole job.
+            if (remote && result.outcome == LibraryOutcome::Failed &&
+                result.error.starts_with(WideToUtf8(L"Blender 首次无界面初始化")))
+                result.outcome = LibraryOutcome::NoAccess;
             switch (result.outcome) {
                 case LibraryOutcome::Completed:
                     finish(TaskState::Completed);
@@ -2490,10 +2524,10 @@ struct NodeApp::Impl {
                     frame->error.clear();
                     break;
                 case LibraryOutcome::Retry:
-                    requeue(std::chrono::seconds(0));
+                    requeue(std::chrono::seconds(0), false);
                     break;
                 case LibraryOutcome::Unavailable:
-                    requeue(std::chrono::seconds(15));
+                    requeue(std::chrono::seconds(15), false);
                     break;
                 case LibraryOutcome::NoAccess:
                     // 0.3.0-nas.1 and nas.2 sent the text of their own script.
@@ -2503,7 +2537,7 @@ struct NodeApp::Impl {
                             L"请把它更新到 0.3.0-nas.3 或更高版本");
                     if (remote) {
                         RejectPeer(job->id, node, result.error);
-                        requeue(std::chrono::seconds(0));
+                        requeue(std::chrono::seconds(0), false);
                     } else {
                         finish(TaskState::Failed);
                         frame->error = result.error;
@@ -2513,7 +2547,11 @@ struct NodeApp::Impl {
                     break;
                 case LibraryOutcome::Failed:
                     if (result.transient && frame->dispatchAttempts < 3) {
-                        requeue(std::chrono::seconds(5));
+                        LogWarning("frame is rendered again after a file problem; job=" +
+                                   job->id + "; frame=" + std::to_string(frame->frame) +
+                                   "; node=" + frame->assignedNodeName + "; error=" +
+                                   LogExcerpt(result.error));
+                        requeue(std::chrono::seconds(5), true);
                     } else {
                         finish(TaskState::Failed);
                         frame->error = result.error;
@@ -2531,6 +2569,7 @@ struct NodeApp::Impl {
                             publishingTasks.contains(other.taskId))
                             continue;
                         other.state = TaskState::Failed;
+                        other.keepFailed = true;
                         other.error = result.error;
                         other.endedAt = std::chrono::system_clock::now();
                         other.assignedAt = {};
@@ -2538,6 +2577,7 @@ struct NodeApp::Impl {
                         other.attemptToken.clear();
                     }
                     finish(TaskState::Failed);
+                    frame->keepFailed = true;
                     frame->error = result.error;
                     LogError("library job stopped because its files changed; job=" + job->id +
                              "; " + result.error);
@@ -2779,24 +2819,104 @@ struct NodeApp::Impl {
         manualStatus = std::move(value);
     }
 
+    static bool InStage(const RenderJob& job, const FrameTask& frame) {
+        return job.stage == JobStage::Rendering ||
+            (job.stage == JobStage::Testing &&
+             std::find(job.testFrames.begin(), job.testFrames.end(), frame.frame) !=
+                 job.testFrames.end());
+    }
+
+    // Another computer that can render a failed frame of this job, now or when
+    // it has finished its current work. Requires stateMutex.
+    bool AnotherComputerLocked(const RenderJob& job, const std::string& nodeId) const {
+        const auto now = std::chrono::steady_clock::now();
+        // This computer renders for itself, except test frames of a shared job.
+        if (nodeId != owner->GetConfig().nodeId && job.stage == JobStage::Rendering) return true;
+        return std::any_of(job.projectTransfers.begin(), job.projectTransfers.end(),
+            [&](const ProjectTransfer& transfer) {
+                const auto peer = peers.find(transfer.nodeId);
+                return transfer.nodeId != nodeId && peer != peers.end() &&
+                    (transfer.state == ProjectTransferState::Completed ||
+                     transfer.state == ProjectTransferState::Cached) &&
+                    now - peer->second.lastSeen <= kPeerTimeout &&
+                    PeerJobProblem(job, peer->second).empty() &&
+                    (!peer->second.idleReadyKnown || peer->second.idleReady) &&
+                    !ActivePause(rejectedJobPeers, job.id, transfer.nodeId);
+            });
+    }
+
+    // Called when all frames of the stage have ended and some failed. Each of
+    // them gets up to kAutoRetries new tries, alone and if possible on another
+    // computer. Afterwards the failure is final and goes to the log. Returns
+    // whether frames wait for a new try. Requires stateMutex.
+    bool RetryFailedLocked(RenderJob& job) {
+        bool again = false;
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& frame : job.frames) {
+            if (frame.state != TaskState::Failed || frame.keepFailed ||
+                frame.autoRetries >= kAutoRetries || !InStage(job, frame))
+                continue;
+            again = true;
+            ++frame.autoRetries;
+            LogWarning("failed frame is rendered again; job=" + job.id + "; name=" + job.name +
+                       "; frame=" + std::to_string(frame.frame) + "; try=" +
+                       std::to_string(frame.autoRetries) + " of " +
+                       std::to_string(kAutoRetries) + "; node=" + frame.assignedNodeName +
+                       "; error=" + LogExcerpt(frame.error));
+            frame.failedNodeId = frame.assignedNodeId;
+            frame.retryAt = now + (owner->mockRenderer_ ? std::chrono::milliseconds(200)
+                                                        : std::chrono::milliseconds(5000));
+            frame.othersUntil = AnotherComputerLocked(job, frame.failedNodeId)
+                ? now + kPreferOthers : std::chrono::steady_clock::time_point{};
+            // The error stays visible until the frame renders again.
+            frame.state = TaskState::Pending;
+            frame.assignedNodeId.clear();
+            frame.assignedNodeName.clear();
+            frame.assignedPackageId.clear();
+            frame.assignedAt = {};
+            frame.attemptToken.clear();
+            frame.startedAt = {};
+            frame.endedAt = {};
+        }
+        if (again) return true;
+        for (const auto& frame : job.frames)
+            if (frame.state == TaskState::Failed && !frame.keepFailed && InStage(job, frame))
+                LogError("frame failed; job=" + job.id + "; name=" + job.name + "; frame=" +
+                         std::to_string(frame.frame) + "; automatic retries=" +
+                         std::to_string(frame.autoRetries) + "; node=" + frame.assignedNodeName +
+                         "; error=" + LogExcerpt(frame.error) +
+                         (frame.log.empty() ? "" : "; log=" + WideToUtf8(frame.log.wstring())));
+        return false;
+    }
+
+    // Requires stateMutex.
     void RefreshExecutionStageLocked(RenderJob& job) {
         if (job.stage == JobStage::Testing) {
             bool allComplete = !job.testFrames.empty();
-            bool anyFailed = false;
+            bool allEnded = true, anyFailed = false, anyMissing = false;
             for (int testFrame : job.testFrames) {
                 auto frame = std::find_if(job.frames.begin(), job.frames.end(),
                     [&](const FrameTask& value) { return value.frame == testFrame; });
                 if (frame == job.frames.end()) {
-                    anyFailed = true;
+                    anyMissing = true;
                     allComplete = false;
                     continue;
                 }
                 allComplete = allComplete && frame->state == TaskState::Completed;
                 anyFailed = anyFailed || frame->state == TaskState::Failed;
+                allEnded = allEnded && (frame->state == TaskState::Completed ||
+                                        frame->state == TaskState::Failed ||
+                                        frame->state == TaskState::Stopped);
             }
-            if (anyFailed) job.stage = JobStage::TestFailed;
-            else if (allComplete) job.stage = JobStage::TestCompleted;
-            return;
+            if (anyMissing || (anyFailed && allEnded && !RetryFailedLocked(job)))
+                job.stage = JobStage::TestFailed;
+            if (!allComplete) return;
+            if (!job.startAfterTest) {
+                job.stage = JobStage::TestCompleted;
+                return;
+            }
+            job.stage = JobStage::Rendering;
+            LogInfo("test frames complete; full render released automatically; job=" + job.id);
         }
         if (job.stage != JobStage::Rendering) return;
         if (job.frames.empty()) return;
@@ -2809,9 +2929,9 @@ struct NodeApp::Impl {
             anyFailed = anyFailed || frame.state == TaskState::Failed;
             anyStopped = anyStopped || frame.state == TaskState::Stopped;
         }
-        if (allTerminal)
-            job.stage = anyFailed ? JobStage::Failed
-                : anyStopped ? JobStage::Stopped : JobStage::Completed;
+        if (!allTerminal || (anyFailed && !anyStopped && RetryFailedLocked(job))) return;
+        job.stage = anyFailed ? JobStage::Failed
+            : anyStopped ? JobStage::Stopped : JobStage::Completed;
     }
 
     void MaintainJobHistory() {
@@ -2821,7 +2941,9 @@ struct NodeApp::Impl {
         {
             std::scoped_lock lock(stateMutex);
             for (auto& job : jobs) {
+                const JobStage before = job.stage;
                 RefreshExecutionStageLocked(job);
+                changed = changed || job.stage != before;
                 const bool terminal = !job.frames.empty() && std::all_of(
                     job.frames.begin(), job.frames.end(), [](const FrameTask& frame) {
                         return frame.state == TaskState::Completed ||
@@ -2972,6 +3094,7 @@ struct NodeApp::Impl {
                         {"assigned_node_name", frame.assignedNodeName},
                         {"assigned_package_id", frame.assignedPackageId},
                         {"dispatch_attempts", frame.dispatchAttempts},
+                        {"auto_retries", frame.autoRetries},
                         {"attempt_token", frame.attemptToken},
                         {"output", StoredJobPath(job, frame.output, storageRoot)},
                         {"log", StoredPathText(frame.log, storageRoot)},
@@ -3007,6 +3130,7 @@ struct NodeApp::Impl {
                     {"stage", static_cast<int>(job.stage)},
                     {"package_size", job.packageSize},
                     {"test_frames", job.testFrames},
+                    {"start_after_test", job.startAfterTest},
                     {"project_transfers", transfers},
                     {"frames", frames},
                     {"created_at", UnixMilliseconds(job.createdAt)},
@@ -3097,6 +3221,7 @@ struct NodeApp::Impl {
                             job.testFrames.end())
                         job.testFrames.push_back(frame);
                 }
+                job.startAfterTest = row.value("start_after_test", false);
                 for (const auto& value : row.value("project_transfers", json::array())) {
                     ProjectTransfer transfer;
                     transfer.nodeId = value.value("node_id", "");
@@ -3138,6 +3263,8 @@ struct NodeApp::Impl {
                     frame.assignedNodeName = value.value("assigned_node_name", "");
                     frame.assignedPackageId = value.value("assigned_package_id", "");
                     frame.dispatchAttempts = value.value("dispatch_attempts", 0);
+                    frame.autoRetries = std::clamp(
+                        value.value("auto_retries", 0), 0, kAutoRetries);
                     frame.attemptToken = value.value("attempt_token", "");
                     frame.output = LoadJobPath(
                         job, value.value("output", ""), storageRoot);
@@ -3988,7 +4115,8 @@ struct NodeApp::Impl {
                     body.value("frame_step", step),
                     body.value("package_size", size_t{5}),
                     Utf8ToWide(body.value("test_frames", std::to_string(first))), error,
-                    fs::path(Utf8ToWide(body.value("output", ""))));
+                    fs::path(Utf8ToWide(body.value("output", ""))),
+                    body.value("start_after_test", false));
             } else if (action == "start") {
                 ok = owner->StartFullRender(id, error);
             } else if (action == "stop") {
@@ -4017,9 +4145,17 @@ struct NodeApp::Impl {
                 return failure(response, L"未知操作：" + Utf8ToWide(action), 422);
             }
             if (!ok) return failure(response, error);
-            reply(response, {{"ok", true}, {"job", jobJson(*owner->FindJob(id), false)},
-                             {"notice", WideToUtf8(action == "start"
-                                  ? owner->SourceChangeNotice(id) : std::wstring{})}});
+            const auto current = owner->FindJob(id);
+            if (!current) return failure(response, L"未找到任务", 404);
+            std::wstring notice;
+            if (action == "start") {
+                notice = owner->SourceChangeNotice(id);
+                if (current->stage == JobStage::Testing)
+                    notice += (notice.empty() ? L"" : L"\n") +
+                        std::wstring(L"测试帧还没有渲染完，全部成功后自动开始全速渲染。");
+            }
+            reply(response, {{"ok", true}, {"job", jobJson(*current, false)},
+                             {"notice", WideToUtf8(notice)}});
         });
         server.Get("/v1/update/manifest", [&](const http::Request& request,
                                                   http::Response& response) {
@@ -6118,12 +6254,19 @@ struct NodeApp::Impl {
         discoverySocket.store(INVALID_SOCKET);
     }
 
-    std::optional<Peer> AvailablePeer(const std::string& jobId = {}) {
+    std::optional<Peer> AvailablePeer(const std::string& jobId = {},
+                                      const FrameTask* frame = nullptr) {
         std::scoped_lock lock(stateMutex);
         const auto found = std::find_if(jobs.begin(), jobs.end(), [&](const RenderJob& job) {
             return job.id == jobId;
         });
-        return AvailablePeerLocked(found == jobs.end() ? nullptr : &*found);
+        return AvailablePeerLocked(found == jobs.end() ? nullptr : &*found, frame);
+    }
+
+    // The frame failed on this computer a short time ago, and others can try it.
+    static bool Avoids(const FrameTask& frame, const std::string& nodeId) {
+        return !frame.failedNodeId.empty() && frame.failedNodeId == nodeId &&
+            std::chrono::steady_clock::now() < frame.othersUntil;
     }
 
     // Requires stateMutex. The peer holds a lease of any job.
@@ -6137,9 +6280,11 @@ struct NodeApp::Impl {
     }
 
     // Requires stateMutex.
-    std::optional<Peer> AvailablePeerLocked(const RenderJob* targetJob) const {
+    std::optional<Peer> AvailablePeerLocked(const RenderJob* targetJob,
+                                            const FrameTask* frame = nullptr) const {
         const auto now = std::chrono::steady_clock::now();
         for (const auto& [id, peer] : peers) {
+            if (frame && Avoids(*frame, peer.nodeId)) continue;
             if (targetJob && (ActivePause(rejectedJobPeers, targetJob->id, peer.nodeId) ||
                               ActivePause(jobPeerBackoff, targetJob->id, peer.nodeId)))
                 continue;
@@ -6184,11 +6329,7 @@ struct NodeApp::Impl {
 
     // A frame that the scheduler may assign now. Requires stateMutex.
     static bool WaitsForComputer(const RenderJob& job, const FrameTask& frame) {
-        return frame.state == TaskState::Pending &&
-            (job.stage == JobStage::Rendering ||
-             (job.stage == JobStage::Testing &&
-              std::find(job.testFrames.begin(), job.testFrames.end(), frame.frame) !=
-                  job.testFrames.end()));
+        return frame.state == TaskState::Pending && InStage(job, frame);
     }
 
     // Older computers refuse frame 0 of a copied project, so the computer that
@@ -6201,11 +6342,22 @@ struct NodeApp::Impl {
     // before it reserves frames, so a job that has to wait costs almost
     // nothing and never stands in the way of the next one. Requires stateMutex.
     bool CanStartLocked(const RenderJob& job) const {
-        const auto first = std::find_if(job.frames.begin(), job.frames.end(),
-            [&](const FrameTask& frame) { return WaitsForComputer(job, frame); });
-        if (first == job.frames.end()) return false;
-        if (AvailablePeerLocked(&job)) return true;
-        if (workerAssigned.load() != 0) return false;
+        const auto now = std::chrono::steady_clock::now();
+        // The answer is the same for all frames that avoid the same computer.
+        std::set<std::string> asked;
+        for (const auto& frame : job.frames)
+            if (WaitsForComputer(job, frame) && now >= frame.retryAt &&
+                asked.insert(Avoids(frame, frame.failedNodeId) ? frame.failedNodeId
+                                                               : std::string{}).second &&
+                CanTakeLocked(job, frame))
+                return true;
+        return false;
+    }
+
+    // Requires stateMutex.
+    bool CanTakeLocked(const RenderJob& job, const FrameTask& frame) const {
+        if (AvailablePeerLocked(&job, &frame)) return true;
+        if (workerAssigned.load() != 0 || Avoids(frame, owner->GetConfig().nodeId)) return false;
         if (job.Library()) {
             const auto retry = localLibraryRetryAt.find(job.id);
             if (retry != localLibraryRetryAt.end() &&
@@ -6213,7 +6365,7 @@ struct NodeApp::Impl {
                 return false;
         }
         // Test frames prove the other computers, so they wait for one of them.
-        return job.stage != JobStage::Testing || OnlyLocal(job, first->frame) ||
+        return job.stage != JobStage::Testing || OnlyLocal(job, frame.frame) ||
             !HasNonRejectedParticipantLocked(job);
     }
 
@@ -6252,6 +6404,8 @@ struct NodeApp::Impl {
                 set("in_use", L"有人在使用，空闲后接单");
             else if (backoff)
                 set("retry_later", L"几秒后重试：" + Utf8ToWide(backoff->reason));
+            else if (OnlyAvoidingLocked(job, transfer.nodeId))
+                set("retry_later", L"剩下的帧刚在这台电脑上失败，先换其他电脑重试");
             else
                 set("ready", L"可以接单");
             notes.push_back(std::move(note));
@@ -6259,15 +6413,30 @@ struct NodeApp::Impl {
         return notes;
     }
 
+    // All frames that wait failed on this computer a short time ago.
+    static bool OnlyAvoidingLocked(const RenderJob& job, const std::string& nodeId) {
+        bool any = false;
+        for (const auto& frame : job.frames) {
+            if (!WaitsForComputer(job, frame)) continue;
+            if (!Avoids(frame, nodeId)) return false;
+            any = true;
+        }
+        return any;
+    }
+
     // Requires stateMutex.
     WaitingInfo WaitingLocked(const RenderJob& job) const {
-        bool waits = false;
+        bool waits = false, soon = true;
+        const auto now = std::chrono::steady_clock::now();
         for (const auto& frame : job.frames) {
             if (frame.state == TaskState::Assigned || frame.state == TaskState::Rendering)
                 return {};
-            waits = waits || WaitsForComputer(job, frame);
+            if (!WaitsForComputer(job, frame)) continue;
+            waits = true;
+            soon = soon && now < frame.retryAt;
         }
         if (!waits) return {};
+        if (soon) return {L"失败的帧几秒后自动重试", true};
         if (job.Library()) {
             if (owner->GetConfig().sharedLibraryId != job.libraryId ||
                 !owner->GetConfig().UsesLibrary())
@@ -6288,6 +6457,9 @@ struct NodeApp::Impl {
             reason += L"；还有 " + std::to_wstring(notes.size() - 6) + L" 台";
         if (workerAssigned.load() != 0)
             reason += (reason.empty() ? L"" : L"；") + std::wstring(L"本机正在渲染其他任务");
+        else if (OnlyAvoidingLocked(job, owner->GetConfig().nodeId))
+            reason += (reason.empty() ? L"" : L"；") +
+                std::wstring(L"剩下的帧刚在本机失败，先换其他电脑重试");
         return {reason.empty() ? L"没有可用的电脑" : reason, false};
     }
 
@@ -6890,15 +7062,24 @@ struct NodeApp::Impl {
                     const size_t wantedFrames = std::clamp(
                         jobs[selected].packageSize, size_t{1}, size_t{20});
                     const bool localBusy = workerAssigned.load() != 0;
+                    const auto now = std::chrono::steady_clock::now();
                     for (size_t f = 0; f < jobs[selected].frames.size() &&
                          frameIndices.size() < wantedFrames; ++f) {
-                        if (!WaitsForComputer(jobs[selected], jobs[selected].frames[f])) continue;
-                        // The other frames do not wait for a frame of this computer.
-                        if (localBusy && OnlyLocal(jobs[selected], jobs[selected].frames[f].frame))
+                        auto& frame = jobs[selected].frames[f];
+                        if (!WaitsForComputer(jobs[selected], frame) || now < frame.retryAt)
                             continue;
-                        jobs[selected].frames[f].state = TaskState::Dispatching;
+                        // The other frames do not wait for a frame of this computer.
+                        if (localBusy && OnlyLocal(jobs[selected], frame.frame)) continue;
+                        // A frame that failed goes alone, so it cannot end the
+                        // package of others.
+                        const bool failedBefore = frame.autoRetries > 0;
+                        if (failedBefore && (!frameIndices.empty() ||
+                                             !CanTakeLocked(jobs[selected], frame)))
+                            continue;
+                        frame.state = TaskState::Dispatching;
                         frameIndices.push_back(f);
-                        frameCopies.push_back(jobs[selected].frames[f]);
+                        frameCopies.push_back(frame);
+                        if (failedBefore) break;
                     }
                     found = !frameIndices.empty();
                     if (!found) {
@@ -6931,7 +7112,7 @@ struct NodeApp::Impl {
                 frameCopies.resize(1);
             }
             auto peer = forceLocalFrameZero ? std::optional<Peer>{}
-                                            : AvailablePeer(jobCopy.id);
+                                            : AvailablePeer(jobCopy.id, &frameCopies.front());
             if (peer && frameIndices.size() > EffectiveRemotePackageLimit(*peer)) {
                 std::scoped_lock lock(stateMutex);
                 const size_t retained = std::min(
@@ -7056,7 +7237,7 @@ struct NodeApp::Impl {
             // capacity. Put the reservation back so the next eligible peer gets
             // the package before the local worker is considered.
             if (!handled && peer && !jobCancelled->load() &&
-                AvailablePeer(jobCopy.id).has_value()) {
+                AvailablePeer(jobCopy.id, &frameCopies.front()).has_value()) {
                 std::scoped_lock lock(stateMutex);
                 for (size_t frameIndex : frameIndices) {
                     if (jobIndex >= jobs.size() ||
@@ -7089,6 +7270,7 @@ struct NodeApp::Impl {
                     std::chrono::steady_clock::now() < retry->second;
             }
             if (!handled && !localPause && !jobCancelled->load() &&
+                !Avoids(frameCopies.front(), owner->GetConfig().nodeId) &&
                 workerAssigned.compare_exchange_strong(expectedAssigned, 1)) {
                 WorkItem item;
                 item.taskId = frameCopies.front().taskId;
@@ -7581,6 +7763,16 @@ struct NodeApp::Impl {
                     timing.startedAt = std::chrono::system_clock::now();
                     frameStarted(frame.frame, timing.startedAt);
                     Sleep(150);
+                    // The self-test says how many times this frame fails.
+                    const fs::path fault = library.root.parent_path() /
+                        (L"mock-fault-" + std::to_wstring(frame.frame) + L".txt");
+                    if (const int left = std::atoi(ReadFileText(fault).c_str()); left > 0) {
+                        WriteFileText(fault, std::to_string(left - 1));
+                        result.rendererVersion = item.softwareVersion;
+                        result.error = L"Traceback\nRuntimeError: mock fault\nBlender quit";
+                        rendered = false;
+                        break;
+                    }
                     std::vector<RenderArtifact> artifacts;
                     const fs::path image = item.artifactDir /
                         (std::to_wstring(frame.frame) + L".png");
@@ -7639,9 +7831,21 @@ struct NodeApp::Impl {
                 }
             }
         }
-        for (const auto& frame : item.frames)
-            if (!reportedFrames.contains(frame.frame))
+        // One broken frame ends the package. The frames behind it did not even
+        // start, so they do not fail; another package renders them. This always
+        // ends, because every package completes or fails at least one frame.
+        const bool someEnded = rest == LibraryOutcome::Failed &&
+            (!deliveredFrames.empty() ||
+             std::any_of(startedFrames.begin(), startedFrames.end(),
+                         [&](int number) { return !reportedFrames.contains(number); }));
+        for (const auto& frame : item.frames) {
+            if (reportedFrames.contains(frame.frame)) continue;
+            if (someEnded && !startedFrames.contains(frame.frame))
+                deliver(frame, LibraryOutcome::Retry,
+                        L"同一包里前面的一帧没有渲染完，这一帧重新分配", {}, {});
+            else
                 deliver(frame, rest, restError, {}, {});
+        }
         if (!RemoveTree(item.artifactDir))
             LogWarning("library work folder is removed with its job later; package=" +
                        item.packageId);
@@ -7722,6 +7926,12 @@ struct NodeApp::Impl {
         if (blenderError.find(L"No usable Cycles GPU device") != std::wstring::npos) {
             outcome = LibraryOutcome::NoAccess;
             message = L"本机的 Blender 没有可用的 Cycles GPU，请在 Blender 偏好设置里启用";
+            return;
+        }
+        if (rendererVersion.empty()) {
+            // Not a fault of the frame: Blender did not even print its version.
+            outcome = LibraryOutcome::NoAccess;
+            message = L"本机的 Blender 无法启动：" + blenderError.substr(0, 400);
             return;
         }
         if (otherVersion) {
@@ -8988,6 +9198,7 @@ bool NodeApp::ResumeStoppedJob(const std::string& jobId, std::wstring& error) {
             frame.assignedAt = {};
             frame.attemptToken.clear();
             if (job->Library()) frame.dispatchAttempts = 0;
+            ForgetFailures(frame);
             frame.output.clear();
             frame.log.clear();
             frame.artifacts.clear();
@@ -9062,6 +9273,7 @@ bool NodeApp::RetryFailedFrames(const std::string& jobId, std::wstring& error) {
             frame.assignedAt = {};
             frame.attemptToken.clear();
             if (job->Library()) frame.dispatchAttempts = 0;
+            ForgetFailures(frame);
             frame.output.clear();
             frame.log.clear();
             frame.artifacts.clear();
@@ -9127,6 +9339,7 @@ bool NodeApp::RetryFrame(
         frame->assignedAt = {};
         frame->attemptToken.clear();
         if (job->Library()) frame->dispatchAttempts = 0;
+        ForgetFailures(*frame);
         frame->output.clear();
         frame->log.clear();
         frame->artifacts.clear();
@@ -9825,7 +10038,8 @@ bool NodeApp::ConfigureAndStartTest(
     size_t packageSize,
     const std::wstring& testFrameExpression,
     std::wstring& error,
-    const fs::path& outputParent) {
+    const fs::path& outputParent,
+    bool startAfterTest) {
     if (!SafeId(jobId) || frameStart < kBlenderFrameMin || frameEnd < frameStart ||
         frameEnd > kBlenderFrameMax || frameStep < 1 || packageSize < 1 ||
         packageSize > 20) {
@@ -9899,6 +10113,7 @@ bool NodeApp::ConfigureAndStartTest(
         }
         job->packageSize = packageSize;
         job->testFrames = std::move(tests);
+        job->startAfterTest = startAfterTest;
         if (!outputDirectory.empty()) job->outputDirectory = outputDirectory;
         Config config = GetConfig();
         auto profile = std::find_if(
@@ -9935,6 +10150,7 @@ bool NodeApp::StartFullRender(const std::string& jobId, std::wstring& error) {
     }
     std::unique_lock stageGate(impl_->jobStageGateMutex);
     JobStage previousStage = JobStage::TestCompleted;
+    bool previousAutomatic = false;
     {
         std::scoped_lock lock(impl_->stateMutex);
         auto job = std::find_if(impl_->jobs.begin(), impl_->jobs.end(),
@@ -9943,22 +10159,30 @@ bool NodeApp::StartFullRender(const std::string& jobId, std::wstring& error) {
             error = L"未找到任务";
             return false;
         }
-        if (job->stage != JobStage::TestCompleted) {
-            error = L"只有测试完成的任务才能开始全速渲染";
+        if (job->stage != JobStage::TestCompleted && job->stage != JobStage::Testing) {
+            error = job->stage == JobStage::Rendering
+                ? L"任务已经在全速渲染" : L"测试帧全部成功后才能开始全速渲染";
             return false;
         }
         previousStage = job->stage;
-        job->stage = JobStage::Rendering;
+        previousAutomatic = job->startAfterTest;
+        if (job->stage == JobStage::Testing) job->startAfterTest = true;
+        else job->stage = JobStage::Rendering;
     }
     if (!impl_->PersistJobs(jobId, &error)) {
         std::scoped_lock lock(impl_->stateMutex);
         auto job = std::find_if(impl_->jobs.begin(), impl_->jobs.end(),
             [&](const RenderJob& value) { return value.id == jobId; });
-        if (job != impl_->jobs.end()) job->stage = previousStage;
+        if (job != impl_->jobs.end()) {
+            job->stage = previousStage;
+            job->startAfterTest = previousAutomatic;
+        }
         return false;
     }
     impl_->Notify();
-    LogInfo("full render released; job=" + jobId);
+    LogInfo((previousStage == JobStage::Testing
+                 ? "full render follows the test frames; job=" : "full render released; job=") +
+            jobId);
     return true;
 }
 

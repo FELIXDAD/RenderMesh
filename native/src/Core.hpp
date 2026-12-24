@@ -33,7 +33,7 @@ using json = nlohmann::json;
 // numeric versions take one. A suffix keeps a special build out of that. Test
 // builds set RM_APP_VERSION to exercise the update itself.
 #ifndef RM_APP_VERSION
-#define RM_APP_VERSION "0.3.0-nas.3"
+#define RM_APP_VERSION "0.3.0-nas.4"
 #endif
 inline constexpr char kRenderMeshAppVersion[] = RM_APP_VERSION;
 inline constexpr int kBlenderFrameMin = 0;
@@ -403,6 +403,12 @@ struct FrameTask {
     std::string assignedPackageId;
     std::chrono::steady_clock::time_point assignedAt{};
     int dispatchAttempts = 0;
+    // Automatic new tries after the frame failed, see RetryFailedLocked.
+    int autoRetries = 0;
+    bool keepFailed = false;   // a new try cannot help, and the log has the reason
+    std::string failedNodeId;  // prefer another computer until `othersUntil`
+    std::chrono::steady_clock::time_point othersUntil{};
+    std::chrono::steady_clock::time_point retryAt{};
     std::string attemptToken;
     fs::path output;
     fs::path log;
@@ -436,6 +442,7 @@ struct RenderJob {
     JobStage stage = JobStage::Rendering;
     size_t packageSize = 5;
     std::vector<int> testFrames;
+    bool startAfterTest = false;  // render all frames when the test frames succeed
     std::vector<ProjectTransfer> projectTransfers;
     std::vector<FrameTask> frames;
     std::chrono::system_clock::time_point createdAt;
@@ -635,7 +642,10 @@ public:
         size_t packageSize,
         const std::wstring& testFrameExpression,
         std::wstring& error,
-        const fs::path& outputParent = {});
+        const fs::path& outputParent = {},
+        bool startAfterTest = false);
+    // Renders all frames. While the test frames render, this only makes the
+    // start automatic: it follows as soon as all test frames are complete.
     bool StartFullRender(const std::string& jobId, std::wstring& error);
     bool ExcludeProjectTransfer(
         const std::string& jobId, const std::string& nodeId, std::wstring& error);

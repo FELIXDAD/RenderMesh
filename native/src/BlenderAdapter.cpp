@@ -979,13 +979,27 @@ def file_state(root):
                 pass
     return result
 
-def persist():
+def persist(final=False):
+    # RenderMesh and virus scanners read this file while it is replaced, and
+    # Windows then refuses the new one for a moment. A refused progress report
+    # must not end the package: every report contains all earlier ones.
     temporary = manifest_path + '.tmp'
-    with open(temporary, 'w', encoding='utf-8') as handle:
-        json.dump({'completed': completed, 'artifacts': artifacts,
-                   'started_at': started_at, 'ended_at': ended_at, 'error': error}, handle,
-                   ensure_ascii=False, indent=2)
-    os.replace(temporary, manifest_path)
+    deadline = time.monotonic() + (30 if final else 3)
+    while True:
+        try:
+            with open(temporary, 'w', encoding='utf-8') as handle:
+                json.dump({'completed': completed, 'artifacts': artifacts,
+                           'started_at': started_at, 'ended_at': ended_at, 'error': error},
+                          handle, ensure_ascii=False, indent=2)
+            os.replace(temporary, manifest_path)
+            return
+        except OSError as problem:
+            if time.monotonic() >= deadline:
+                if final:
+                    raise
+                print(f'RenderMesh: progress report delayed: {problem}', flush=True)
+                return
+            time.sleep(0.01)
 active_frame = None
 try:
     if options:
@@ -1064,7 +1078,7 @@ except Exception:
         print(f'RENDERMESH_FRAME_END {active_frame} failed', flush=True)
     persist()
     raise
-persist()
+persist(True)
 kernel32.CloseHandle(phase_mutex)
 )PY";
 

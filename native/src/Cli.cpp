@@ -265,7 +265,7 @@ RenderMesh.exe update install [--json]
   "install" downloads the program, verifies it, and starts RenderMesh again.
   If the new version does not start, the old version comes back.
   Stop the frames that render on this computer before you install.
-  A version with a suffix, for example "0.3.0-nas.3", does not take updates.
+  A version with a suffix, for example "0.3.0-nas.4", does not take updates.
 )"},
     {"contributions", R"(RenderMesh.exe contributions [--json]
 RenderMesh.exe contributions clear <package-id>|all [--json]
@@ -303,9 +303,12 @@ RenderMesh.exe contributions clear <package-id>|all [--json]
 )"},
     {"test", R"(RenderMesh.exe test <job-id> [--frames <first>-<last>] [--step <n>]
                      [--package <n>] [--test-frames <list>]
-                     [--output <folder>] [--wait] [--timeout <seconds>] [--json]
+                     [--output <folder>] [--then-start] [--wait]
+                     [--timeout <seconds>] [--json]
   Set the frame range of a job and render its test frames.
   Use this command when the job stage is "ready".
+  The job then stops in the stage "test_completed" until somebody runs the
+  command "start". With --then-start, it does not stop.
   --frames <first>-<last>  Render only these frames.
                            The default is the frame range of the project.
   --step <n>               Render each n-th frame. The default is the step of
@@ -317,13 +320,18 @@ RenderMesh.exe contributions clear <package-id>|all [--json]
                            PowerShell, put a list with commas in quotes.
   --output <folder>        NAS mode only. Write the images below this folder.
                            RenderMesh makes a folder for the job in it.
-  --wait                   Wait until the test frames are complete. The exit
-                           code is 1 if a test frame failed.
+  --then-start             Render all frames as soon as all test frames are
+                           complete. RenderMesh does this itself, also when the
+                           script or agent that ran this command is gone.
+  --wait                   Wait until the test frames are complete, or with
+                           --then-start until the job is complete. The exit
+                           code is 1 if a frame failed.
   --timeout <seconds>      Wait no longer than this time.
 )"},
     {"start", R"(RenderMesh.exe start <job-id> [--wait] [--timeout <seconds>] [--json]
   Render all frames of a job.
-  Use this command when the job stage is "test_completed".
+  Use this command when the job stage is "test_completed". In the stage
+  "testing", the start follows automatically when all test frames are complete.
   --wait               Wait until the job is complete. The exit code is 1 if a
                        frame failed or the job stopped.
   --timeout <seconds>  Wait no longer than this time.
@@ -339,6 +347,8 @@ RenderMesh.exe contributions clear <package-id>|all [--json]
     {"retry", R"(RenderMesh.exe retry <job-id> [--frame <n>] [--wait]
                       [--timeout <seconds>] [--json]
   Render the failed frames of a job again.
+  RenderMesh already rendered each of them again 3 times, if possible on
+  another computer, before it gave the frame the state "failed".
   --frame <n>          Render only this failed frame again. With --wait, the
                        exit code gives the result of this frame only.
   --wait and --timeout operate as for the command "start".
@@ -414,7 +424,7 @@ const std::set<std::string> kValueOptions = {
     "--output", "--timeout", "--frame", "--tail", "--add", "--remove", "--retry", "--share",
     "--idle", "--matching-id", "--blender", "--auto-start", "--silent-start", "--path"};
 const std::set<std::string> kFlagOptions = {
-    "--json", "--ignore-warnings", "--wait", "--show-matching-id"};
+    "--json", "--ignore-warnings", "--wait", "--then-start", "--show-matching-id"};
 
 Arguments Parse(int count, LPWSTR* values) {
     Arguments arguments;
@@ -553,6 +563,9 @@ std::string FormatTime(int64_t milliseconds) {
     return text;
 }
 
+// The test frames are complete, and somebody has to release the other frames.
+bool NeedsStart(const json& job) { return job.value("stage", "") == "test_completed"; }
+
 std::string JobLine(const json& job) {
     return job.value("id", "") + "  " + job.value("stage", "") + "  " +
         std::to_string(job.value("frames_completed", 0)) + "/" +
@@ -561,7 +574,9 @@ std::string JobLine(const json& job) {
             std::to_string(job.value("frames_failed", 0)) : std::string{}) +
         "  " + job.value("name", "") + "\n" +
         (job.value("waiting", "").empty() ? std::string{}
-            : "    waiting: " + job.value("waiting", "") + "\n");
+            : "    waiting: " + job.value("waiting", "") + "\n") +
+        (NeedsStart(job) ? "    next: the other frames start with \"RenderMesh.exe start " +
+            job.value("id", "") + "\"\n" : std::string{});
 }
 
 std::string JobText(const json& job, bool frames) {
@@ -581,7 +596,11 @@ std::string JobText(const json& job, bool frames) {
             : "Output:     " + job.value("output_directory", "") + "\n") +
         "Created:    " + FormatTime(job.value("created_at", int64_t{0})) + "\n" +
         (job.value("waiting", "").empty() ? std::string{}
-            : "Waiting:    " + job.value("waiting", "") + "\n");
+            : "Waiting:    " + job.value("waiting", "") + "\n") +
+        (NeedsStart(job) ? "Next:       The test frames are complete. The other frames start with"
+            " \"RenderMesh.exe start " + job.value("id", "") + "\".\n"
+         : job.value("stage", "") == "testing" && job.value("start_after_test", false)
+            ? "Next:       All frames start when the test frames are complete.\n" : std::string{});
     for (const auto& transfer : job.value("transfers", json::array()))
         text += "Copy to:    " + transfer.value("node_name", "") + "  " +
             transfer.value("state", "") + "  " +
@@ -893,6 +912,7 @@ int JobAction(const Arguments& arguments, Reporter& reporter, LocalNode& node,
             body["test_frames"] = WideToUtf8(tests);
         if (const auto folder = arguments.Option("--output"); !folder.empty())
             body["output"] = WideToUtf8(fs::absolute(folder).wstring());
+        body["start_after_test"] = arguments.flags.contains("--then-start");
     } else if (action == "retry") {
         if (const auto frame = arguments.Option("--frame"); !frame.empty()) {
             if (!ParseInt(frame, number))

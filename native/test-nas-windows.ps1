@@ -31,6 +31,7 @@ $background = [ordered]@{
     'nas-main' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'main'))
     'nas-changed' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'changed'))
     'nas-queue' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'queue'))
+    'nas-retry' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'retry'))
     # Three farms at once: the moment of an outage is a matter of chance.
     'nas-outage' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))
     'nas-outage-2' = @($Python, @($nas, $dev, $Blender, $NasFolder, $LocalFolder, 'outage'))

@@ -196,6 +196,7 @@ enum ControlId {
     ID_TRAY_STATUS,
     ID_TRAY_TOGGLE_SHARE,
     ID_TRAY_EXIT,
+    ID_CONFIG_START_AFTER_TEST,
 };
 
 std::unique_ptr<NodeApp> gApp;
@@ -1257,7 +1258,13 @@ void ApplyTheme() {
 
 HWND Item(int id) { return GetDlgItem(gWindow, id); }
 
-void PaintRememberCheckbox(HWND window) {
+std::wstring Text(HWND control);
+
+bool IsPaintedCheckbox(int controlId) {
+    return controlId == ID_INTERNAL_REMEMBER || controlId == ID_CONFIG_START_AFTER_TEST;
+}
+
+void PaintCheckbox(HWND window) {
     PAINTSTRUCT paint{};
     HDC dc = BeginPaint(window, &paint);
     RECT rect{};
@@ -1266,7 +1273,8 @@ void PaintRememberCheckbox(HWND window) {
     const COLORREF text = gDarkTheme ? RGB(218, 220, 232) : RGB(52, 54, 64);
     const COLORREF border = gDarkTheme ? RGB(92, 94, 110) : RGB(166, 170, 184);
     HBRUSH background = CreateSolidBrush(surface);
-    FillRect(dc, &rect, background);
+    FillRect(dc, &rect, GetDlgCtrlID(window) == ID_CONFIG_START_AFTER_TEST
+                            ? gBackgroundBrush : background);
     DeleteObject(background);
 
     RECT box{rect.left + 2, rect.top + (rect.bottom - rect.top - 20) / 2,
@@ -1294,7 +1302,7 @@ void PaintRememberCheckbox(HWND window) {
     SetTextColor(dc, text);
     HGDIOBJ oldFont = SelectObject(dc, gFont);
     RECT label{box.right + 10, rect.top, rect.right, rect.bottom};
-    DrawTextW(dc, L"记住本次选择", -1, &label,
+    DrawTextW(dc, Text(window).c_str(), -1, &label,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     if (GetFocus() == window) DrawFocusRect(dc, &label);
     SelectObject(dc, oldFont);
@@ -1324,15 +1332,15 @@ LRESULT CALLBACK ButtonSubclassProc(HWND window, UINT message, WPARAM wParam,
     // Accessibility and automation tools press a button with BM_CLICK. Windows
     // then still reads the button after the command closed its window, and the
     // program crashed. A mouse click does not have this problem.
-    if (message == BM_CLICK && controlId != ID_INTERNAL_REMEMBER) {
+    if (message == BM_CLICK && !IsPaintedCheckbox(controlId)) {
         if (IsWindowEnabled(window))
             SendMessageW(GetParent(window), WM_COMMAND,
                          MAKEWPARAM(controlId, BN_CLICKED),
                          reinterpret_cast<LPARAM>(window));
         return 0;
     }
-    if (message == WM_PAINT && controlId == ID_INTERNAL_REMEMBER) {
-        PaintRememberCheckbox(window);
+    if (message == WM_PAINT && IsPaintedCheckbox(controlId)) {
+        PaintCheckbox(window);
         return 0;
     }
     if (message == WM_KEYDOWN &&
@@ -1342,7 +1350,7 @@ LRESULT CALLBACK ButtonSubclassProc(HWND window, UINT message, WPARAM wParam,
         return 0;
     }
     if ((message == WM_SETFOCUS || message == WM_KILLFOCUS) &&
-        controlId == ID_INTERNAL_REMEMBER) {
+        IsPaintedCheckbox(controlId)) {
         InvalidateRect(window, nullptr, TRUE);
     }
     if (message == WM_MOUSEMOVE && !GetPropW(window, L"RM_HOVER")) {
@@ -2809,7 +2817,9 @@ void ExecuteJobContextCommand(UINT command, const RenderJob& job) {
             if (!gApp->StartFullRender(job.id, error))
                 ShowInternalNotice(L"无法开始全速渲染", error);
             else {
-                SetStatusText(L"测试已确认，正式帧已进入全速渲染。");
+                SetStatusText(job.stage == JobStage::Testing
+                    ? L"测试帧全部成功后自动全速渲染。"
+                    : L"测试已确认，正式帧已进入全速渲染。");
                 const std::wstring notice = gApp->SourceChangeNotice(job.id);
                 if (!notice.empty()) ShowInternalNotice(L"原工程有更新的版本", notice);
             }
@@ -2847,6 +2857,12 @@ void ExecuteJobContextCommand(UINT command, const RenderJob& job) {
     RefreshLists();
 }
 
+// While the test frames render, the start is automatic when they are complete.
+bool CanStartFullRender(const RenderJob& job) {
+    return job.stage == JobStage::TestCompleted ||
+        (job.stage == JobStage::Testing && !job.startAfterTest);
+}
+
 void ExecuteBulkJobContextCommand(UINT command, const std::vector<RenderJob>& jobs) {
     if (jobs.empty()) return;
     if (command == ID_JOB_BULK_DELETE) {
@@ -2865,7 +2881,7 @@ void ExecuteBulkJobContextCommand(UINT command, const std::vector<RenderJob>& jo
     size_t skipped = 0;
     std::wstring lastError;
     for (const auto& job : jobs) {
-        if (job.stage != JobStage::TestCompleted) {
+        if (!CanStartFullRender(job)) {
             ++skipped;
             continue;
         }
@@ -2953,6 +2969,7 @@ void ShowJobContextMenu(POINT screenPoint) {
     static const MenuItemData openOutput{L"打开本地下载目录"};
     static const MenuItemData details{L"查看作业详情"};
     static const MenuItemData fullRender{L"全速渲染"};
+    static const MenuItemData fullRenderLater{L"测试成功后自动全速"};
     static const MenuItemData resumeRender{L"恢复渲染"};
     static const MenuItemData retryFailed{L"重新渲染失败帧"};
     static const MenuItemData editParticipants{L"编辑渲染主机"};
@@ -2966,11 +2983,8 @@ void ShowJobContextMenu(POINT screenPoint) {
     HMENU menu = CreatePopupMenu();
     HMENU copyMenu = CreatePopupMenu();
     if (jobs.size() > 1) {
-        const bool anyTestCompleted = std::any_of(
-            jobs.begin(), jobs.end(), [](const RenderJob& value) {
-                return value.stage == JobStage::TestCompleted;
-            });
-        AppendMenuW(menu, MF_OWNERDRAW | (anyTestCompleted ? 0 : MF_GRAYED),
+        const bool anyCanStart = std::any_of(jobs.begin(), jobs.end(), CanStartFullRender);
+        AppendMenuW(menu, MF_OWNERDRAW | (anyCanStart ? 0 : MF_GRAYED),
                     ID_JOB_BULK_START_FULL,
                     reinterpret_cast<LPCWSTR>(&bulkFullRender));
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -3010,8 +3024,9 @@ void ShowJobContextMenu(POINT screenPoint) {
                     reinterpret_cast<LPCWSTR>(&resumeRender));
     else
         AppendMenuW(menu, MF_OWNERDRAW |
-                    (job.stage == JobStage::TestCompleted ? 0 : MF_GRAYED),
-                    ID_JOB_START_FULL, reinterpret_cast<LPCWSTR>(&fullRender));
+                    (CanStartFullRender(job) ? 0 : MF_GRAYED),
+                    ID_JOB_START_FULL, reinterpret_cast<LPCWSTR>(
+                        job.stage == JobStage::Testing ? &fullRenderLater : &fullRender));
     if (hasFailed)
         AppendMenuW(menu, MF_OWNERDRAW, ID_JOB_RETRY_FAILED,
                     reinterpret_cast<LPCWSTR>(&retryFailed));
@@ -4044,6 +4059,10 @@ void RefreshLists() {
             } else if (const auto waits = waitingJobs.find(job.id);
                        waits != waitingJobs.end() && !waits->second.ready) {
                 state = L"等待电脑";
+                visual = ui::VisualState::Warning;
+            } else if (job.stage == JobStage::TestCompleted) {
+                // Nothing goes on until somebody starts the other frames.
+                state = L"待全速渲染";
                 visual = ui::VisualState::Warning;
             }
             jobRows.push_back({
@@ -5201,6 +5220,8 @@ void LayoutConfigWindow(HWND window) {
                profileActionWidth, 34, TRUE);
     MoveWindow(GetDlgItem(window, ID_CONFIG_TEST_FRAMES), left, 596,
                std::max(180, right - left), 34, TRUE);
+    if (HWND automatic = GetDlgItem(window, ID_CONFIG_START_AFTER_TEST))
+        MoveWindow(automatic, left, 638, std::max(180, right - left), 32, TRUE);
     constexpr int submitWidth = 148;
     constexpr int cancelWidth = 116;
     int buttonTop = 686;
@@ -5375,9 +5396,10 @@ LRESULT CALLBACK ConfigWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
             AddDialogControl(window, L"EDIT", DefaultTestFrames(*job).c_str(),
                              ES_AUTOHSCROLL, 34, 596, 672, 34,
                              ID_CONFIG_TEST_FRAMES);
-            AddDialogControl(window, L"STATIC",
-                L"测试完成后任务会暂停；在任务列表右键选择“全速渲染”才会执行其余帧。",
-                SS_LEFT, 34, 642, 672, 28, 0);
+            ConfigureOwnerButton(AddDialogControl(
+                window, L"BUTTON",
+                L"测试帧全部成功后自动全速渲染（不勾选时会停下，等你右键选择“全速渲染”）",
+                BS_AUTOCHECKBOX | WS_TABSTOP, 34, 638, 672, 32, ID_CONFIG_START_AFTER_TEST));
             if (job->Library()) {
                 gConfigOutputParent.clear();
                 AddDialogControl(window, L"STATIC", L"渲染输出", SS_LEFT,
@@ -5502,12 +5524,19 @@ LRESULT CALLBACK ConfigWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                     SetStatusText(L"渲染软件配置已保存，并设为下次默认选择。");
                 return 0;
             }
+            if (id == ID_CONFIG_START_AFTER_TEST) {
+                InvalidateRect(GetDlgItem(window, id), nullptr, TRUE);
+                return 0;
+            }
             if (id == ID_CONFIG_SUBMIT) {
                 std::wstring error;
                 if (!SaveRenderSoftwareProfileFromWindow(window, error)) {
                     ShowInternalNotice(L"无法使用软件配置", error);
                     return 0;
                 }
+                const bool startAfterTest =
+                    SendMessageW(GetDlgItem(window, ID_CONFIG_START_AFTER_TEST),
+                                 BM_GETCHECK, 0, 0) == BST_CHECKED;
                 const bool ok = gApp->ConfigureAndStartTest(
                     gConfigJobId,
                     DialogInt(window, ID_CONFIG_START, 1),
@@ -5515,12 +5544,14 @@ LRESULT CALLBACK ConfigWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
                     DialogInt(window, ID_CONFIG_STEP, 1),
                     static_cast<size_t>(std::max(0, DialogInt(window, ID_CONFIG_PACKAGE, 5))),
                     Text(GetDlgItem(window, ID_CONFIG_TEST_FRAMES)), error,
-                    gConfigOutputParent);
+                    gConfigOutputParent, startAfterTest);
                 if (!ok) {
                     ShowInternalNotice(L"无法开始测试", error);
                     return 0;
                 }
-                SetStatusText(L"测试帧已进入队列；在线节点优先，否则由本机渲染。");
+                SetStatusText(startAfterTest
+                    ? L"测试帧已进入队列；全部成功后自动全速渲染。"
+                    : L"测试帧已进入队列；完成后右键任务选择“全速渲染”。");
                 DestroyWindow(window);
                 RefreshLists();
                 return 0;

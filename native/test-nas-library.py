@@ -1,18 +1,21 @@
 """End-to-end test of the company NAS mode with a real NAS and real Blender.
 
 Usage: python test-nas-library.py <RenderMesh-dev.exe> <blender.exe> <nas folder> <local folder>
-                                  [main|changed|outage|queue|versions] [<other blender.exe>]
+                                  [main|changed|outage|queue|retry|versions] [<other blender.exe>]
 
 <nas folder> needs a mapped drive letter, for example Z:\\_RenderMesh_test. The
 test writes only to a new subfolder of it and to a new subfolder of <local
 folder>. "queue" checks that a job that cannot start never stops the next one; with
 --reproduce it expects the fault of 0.3.0-nas.1 and proves the documented way out.
+"retry" keeps the progress file of Blender busy, as a reader of it did in 0.3.0-nas.3,
+and starts the full render without anybody who waits for the test frames.
 "versions" needs a second Blender version for the second node.
 Two isolated nodes run on this computer: one selects the library with
 the drive letter, the other one with \\\\server\\share. They use their own data
 folders, ports and matching ID. The three parts can run at the same time.
 """
 import ctypes
+import glob
 import json
 import os
 import random
@@ -423,6 +426,53 @@ def part_queue(farm, reproduce=False):
           'the job continues when the computer comes back', job)
 
 
+def part_retry(farm):
+    """0.3.0-nas.3 gave up a package when somebody read its progress file."""
+    stop, held = threading.Event(), [0]
+
+    def reader():
+        while not stop.is_set():
+            for node in (farm.origin, farm.worker):
+                for path in glob.glob(os.path.join(node.data, '**', 'render-package.json'),
+                                      recursive=True):
+                    try:
+                        with open(path, 'rb') as handle:
+                            handle.read()
+                            held[0] += 1
+                            time.sleep(0.01)
+                    except OSError:
+                        pass
+            time.sleep(0.002)
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    key = farm.submit('unattended')['id']
+    # Nobody waits for the test frame, and nobody runs "start".
+    farm.origin.run('test', key, '--frames', '1-12', '--package', '4', '--test-frames', '1',
+                    '--then-start')
+    check(farm.job(key)['start_after_test'], 'the job starts after its test frame')
+    second = farm.origin.run('submit', os.path.join(farm.nas, 'shot', 'shot.blend'),
+                             '--name', 'start early', '--wait')['job']['id']
+    farm.begin(second, '1-4', '1')
+    early = farm.origin.run('start', second)
+    check('自动' in early.get('notice', ''), '"start" is accepted during the test frame', early)
+    for name in (key, second):
+        job = farm.wait(name, {'completed', 'failed', 'test_failed', 'test_completed'})
+        check(job['stage'] == 'completed' and all(frame['retries'] == 0 for frame in job['frames']),
+              f'{job["name"]}: all frames are complete without a failure', job)
+        for frame in job['frames']:
+            check_picture(frame['output'])
+    stop.set()
+    thread.join()
+    lines = []
+    for node in (farm.origin, farm.worker):
+        for path in glob.glob(os.path.join(node.data, 'logs', '*.log')):
+            with open(path, encoding='utf-8', errors='replace') as handle:
+                lines += [line for line in handle if 'ended early' in line or 'rendered again' in line]
+    check(held[0] > 20 and not lines, f'no package ended early; the file was held {held[0]} times',
+          lines)
+
+
 def part_versions(farm):
     # The second node has another Blender version. The audio file exists only
     # until the submission, as on a disk of the artist's computer.
@@ -535,7 +585,7 @@ def main():
             part_queue(farm, '--reproduce' in sys.argv)
         else:
             {'main': part_main, 'changed': part_changed, 'outage': part_outage,
-             'versions': part_versions}[part](farm)
+             'retry': part_retry, 'versions': part_versions}[part](farm)
         print(f'NAS_LIBRARY_OK {part}', flush=True)
         done = True
     except BaseException:

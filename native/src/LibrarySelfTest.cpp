@@ -93,6 +93,7 @@ public:
         if (error.empty()) error = RenderInPlace();
         if (error.empty()) error = RejectBadResults();
         if (error.empty()) error = NeverBlockOtherJobs();
+        if (error.empty()) error = RetryFailedFrames();
         if (error.empty()) error = StopOnChangedAsset();
         if (error.empty()) error = PauseWhileAway();
         if (error.empty()) error = DeleteOnlyOwnFiles();
@@ -334,6 +335,76 @@ private:
         legacy.supportsProjectCache = true;
         if (PeerAcceptsJob(*origin_->FindJob(finished_), legacy))
             return L"NAS 任务会被派给不支持的旧版本";
+        return {};
+    }
+
+    // The mock renderer fails this frame the given number of times.
+    void Fail(int frame, int times) const {
+        WriteFileText(FaultFile(frame), std::to_string(times));
+    }
+    fs::path FaultFile(int frame) const {
+        return library_.root.parent_path() / (L"mock-fault-" + std::to_wstring(frame) + L".txt");
+    }
+
+    // Failed frames get three new tries on other computers, frames behind them
+    // in the package do not fail, and all of it needs nobody who watches.
+    std::wstring RetryFailedFrames() {
+        std::wstring error;
+        const std::string id = Submit("retries", error);
+        Fail(1, 1);
+        Fail(3, 2);
+        if (id.empty() || !WaitStage(id, JobStage::ReadyToConfigure, 15) ||
+            !origin_->ConfigureAndStartTest(id, 1, 8, 1, 4, L"1", error, {}, true) ||
+            !WaitStage(id, JobStage::Completed, 60))
+            return L"失败的帧没有自动重试，或测试帧完成后没有自动全速渲染：" + error +
+                Describe(id);
+        const auto job = origin_->FindJob(id);
+        for (const auto& frame : job->frames) {
+            const int expected = frame.frame == 1 ? 1 : frame.frame == 3 ? 2 : 0;
+            if (frame.autoRetries != expected)
+                return L"第 " + std::to_wstring(frame.frame) + L" 帧自动重试了 " +
+                    std::to_wstring(frame.autoRetries) + L" 次，应为 " + std::to_wstring(expected);
+        }
+        if (job->frames[2].assignedNodeId == job->frames[2].failedNodeId)
+            return L"失败的帧又分给了同一台电脑";
+
+        // A frame that always fails ends as failed, with its reason in the log.
+        const std::string broken = Submit("broken frame", error);
+        Fail(2, 100);
+        if (broken.empty() || !WaitStage(broken, JobStage::ReadyToConfigure, 15) ||
+            !origin_->ConfigureAndStartTest(broken, 1, 6, 1, 3, L"1", error) ||
+            // The start may come before the test frame is complete.
+            !origin_->StartFullRender(broken, error) ||
+            !WaitStage(broken, JobStage::Failed, 60))
+            return L"一直失败的帧没有结束：" + error + Describe(broken);
+        const auto failed = origin_->FindJob(broken);
+        for (const auto& frame : failed->frames)
+            if (frame.state != (frame.frame == 2 ? TaskState::Failed : TaskState::Completed) ||
+                frame.autoRetries != (frame.frame == 2 ? 3 : 0))
+                return L"失败影响了其他帧，或重试次数不对：" + Describe(broken);
+        if (ReadFileText(FaultFile(2)) != "96") return L"失败的帧不是正好渲染四次";
+        const std::string log = ReadFileText(CurrentLogPath());
+        if (!CurrentLogPath().empty() &&
+            (log.find("frame failed; job=" + broken) == std::string::npos ||
+             (log.find("error=RuntimeError: mock fault\r") == std::string::npos &&
+              log.find("error=RuntimeError: mock fault;") == std::string::npos)))
+            return L"日志里没有失败的帧和原因";
+        // A new try by hand works as before.
+        fs::remove(FaultFile(2));
+        if (!origin_->RetryFailedFrames(broken, error) ||
+            !WaitStage(broken, JobStage::Completed, 30) ||
+            origin_->FindJob(broken)->frames[1].autoRetries != 0)
+            return L"手动重试没有完成：" + error + Describe(broken);
+
+        // Without --then-start, the job stops after the test frames.
+        const std::string stops = StartJob("stops", 4, error);
+        if (stops.empty()) return L"测试帧没有完成：" + error;
+        Sleep(700);
+        if (origin_->FindJob(stops)->stage != JobStage::TestCompleted)
+            return L"没有等待确认就开始了全速渲染";
+        for (int frame : {1, 3}) fs::remove(FaultFile(frame));
+        for (const auto& key : {id, broken, stops})
+            if (!origin_->DeleteJob(key, error)) return error;
         return {};
     }
 
