@@ -33,7 +33,7 @@ using json = nlohmann::json;
 // numeric versions take one. A suffix keeps a special build out of that. Test
 // builds set RM_APP_VERSION to exercise the update itself.
 #ifndef RM_APP_VERSION
-#define RM_APP_VERSION "0.4.0"
+#define RM_APP_VERSION "0.4.1"
 #endif
 inline constexpr char kRenderMeshAppVersion[] = RM_APP_VERSION;
 inline constexpr int kBlenderFrameMin = 0;
@@ -164,6 +164,11 @@ struct Config {
     std::string clusterToken;
     bool pairingPending = false;
     bool shareEnabled = false;
+    // The user closed the switch, or used "pause": this computer renders
+    // nothing, also no frames of its own jobs. A new installation shares
+    // nothing but is not paused.
+    bool renderPaused = false;
+    bool shareWhenResumed = false;
     int idleAfterSeconds = 180;
     int httpPort = 8391;
     int discoveryPort = 8390;
@@ -628,7 +633,11 @@ public:
     std::vector<ContributionRecord> Contributions() const;
     bool DeleteContributionHistory(
         const std::vector<std::string>& packageIds, std::wstring& error);
-    bool StopJob(const std::string& jobId, std::wstring& error);
+    // The frames that render now complete, or with `now` end at once.
+    bool StopJob(const std::string& jobId, std::wstring& error, bool now = false);
+    // Ends the work of this computer at once. Its unfinished frames go back to
+    // their jobs, and it takes no frames until it is resumed.
+    bool PauseRendering(bool paused, std::wstring& error);
     bool ResumeStoppedJob(const std::string& jobId, std::wstring& error);
     bool RetryFailedFrames(const std::string& jobId, std::wstring& error);
     bool RetryFrame(

@@ -5,8 +5,8 @@
 201 RCDATA "../docs/CLI.md"
 
 1 VERSIONINFO
- FILEVERSION 0,4,0,0
- PRODUCTVERSION 0,4,0,0
+ FILEVERSION 0,4,1,0
+ PRODUCTVERSION 0,4,1,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -16,11 +16,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "RenderMesh"
       VALUE "FileDescription", "RenderMesh Blender 分布式渲染农场"
-      VALUE "FileVersion", "0.4.0"
+      VALUE "FileVersion", "0.4.1"
       VALUE "InternalName", "RenderMesh.exe"
       VALUE "OriginalFilename", "RenderMesh.exe"
       VALUE "ProductName", "RenderMesh"
-      VALUE "ProductVersion", "0.4.0"
+      VALUE "ProductVersion", "0.4.1"
     END
   END
   BLOCK "VarFileInfo"

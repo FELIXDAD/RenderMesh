@@ -1,6 +1,6 @@
 # 命令行指南
 
-适用于 RenderMesh 0.4.0。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
+适用于 RenderMesh 0.4.1。桌面界面里和渲染、设置有关的操作，命令行都能做；主题、托盘、关闭行为这些纯界面选项除外。
 
 这份手册已经编进程序，不用联网：`RenderMesh.exe -help` 显示全文，`RenderMesh.exe submit -help` 只看一个命令。
 
@@ -323,11 +323,11 @@ test <job-id> [--frames <first>-<last>] [--step <n>] [--package <n>]
 
 ```text
 start <job-id> [--wait] [--timeout <seconds>]
-stop <job-id>
+stop <job-id>|all [--now]
 resume <job-id> [--wait] [--timeout <seconds>]
 ```
 
-`start` 在任务处于 `test_completed` 时渲染全部帧。任务还在 `testing` 时也可以执行，测试帧全部成功后自动开始，效果和 `test --then-start` 相同。`stop` 等正在渲染的那一帧完成后停止，已完成的帧保留。`resume` 渲染被停止的帧。`--wait` 等到任务结束，全部完成时退出码为 0。
+`start` 在任务处于 `test_completed` 时渲染全部帧。任务还在 `testing` 时也可以执行，测试帧全部成功后自动开始，效果和 `test --then-start` 相同。`stop` 等正在渲染的那一帧完成后停止，已完成的帧保留；加 `--now` 就立即停止，见[立即停止渲染](#pause-和-unpause立即停止渲染)。`resume` 渲染被停止的帧。`--wait` 等到任务结束，全部完成时退出码为 0。
 
 NAS 模式下，如果原工程在提交后又保存过，`start` 会给出 `notice` 提示；任务仍渲染提交时的版本。
 
@@ -335,6 +335,30 @@ NAS 模式下，如果原工程在提交后又保存过，`start` 会给出 `not
 .\RenderMesh.exe start $second | Out-Host
 .\RenderMesh.exe stop $second | Out-Host
 .\RenderMesh.exe resume $second --wait | Out-Host
+```
+
+### pause 和 unpause：立即停止渲染
+
+```text
+pause
+unpause
+```
+
+| 要做的事 | 命令 | 影响 |
+| --- | --- | --- |
+| 这台电脑马上空出来 | `pause` | 只停本机。没渲完的帧放回队列，由其他电脑渲染 |
+| 这台电脑恢复渲染 | `unpause` | 恢复成 `pause` 之前的共享设置 |
+| 马上停掉一个任务 | `stop <job-id> --now` | 停掉这个任务在所有电脑上的渲染 |
+| 马上停掉本机提交的全部任务 | `stop all --now` | 停掉所有正在渲染或等待电脑的任务，用 `resume <job-id>` 继续 |
+
+`pause` 不等当前帧渲完，直接结束 Blender，通常不到一秒，命令返回时本机已经空闲。没渲完的帧不算失败，也不占用自动重试的次数；已经渲完的帧保留。之后本机不接任何帧，包括自己提交的任务，重启程序后也一样，直到 `unpause` 或打开窗口左上角的开关。关掉那个开关和 `pause` 完全相同。`status` 的 `node.paused` 是 `true` 时表示本机已停止渲染。
+
+`stop` 不加 `--now` 时，各台电脑先渲完当前帧。加了 `--now`，本机和 0.4.1 以上版本的电脑立即停止，更早版本的电脑仍会渲完当前帧。
+
+```powershell
+.\RenderMesh.exe pause | Out-Host
+.\RenderMesh.exe unpause | Out-Host
+.\RenderMesh.exe stop all --now | Out-Host
 ```
 
 ### wait：等待
@@ -425,7 +449,7 @@ settings set [<options>]
 | 选项 | 含义 | 首次运行的值 |
 | --- | --- | --- |
 | `--name <name>` | 其他电脑看到的名称 | Windows 电脑名 |
-| `--share on\|off` | 是否为其他电脑渲染 | `off` |
+| `--share on\|off` | 是否为其他电脑渲染。从 `on` 改成 `off` 时，本机立即停止渲染，效果和 `pause` 相同 | `off` |
 | `--idle <seconds>` | 键盘鼠标闲置多久后才接单，1–86400 | 180 |
 | `--matching-id <id>\|new` | 6 位匹配 ID；`new` 随机生成并显示。修改后要在每台电脑上改成同一个 | 随机生成 |
 | `--blender <path>` | 当前软件配置使用的 `blender.exe` | 自动查找 |
@@ -546,6 +570,8 @@ update install
 | `output` | `job_id`、`stage`、`output_directory`、`frames`：`frame`、`output`、`artifacts` |
 | `workers` | `workers`：`node_id`、`name`、`selected`、`state`、`detail`、`dispatch`、`dispatch_detail`（见[流程五](#流程五任务不动时怎么恢复)） |
 | `delete` | `deleted` |
+| `stop all` | `stopped`：停止的任务 ID |
+| `pause`、`unpause` | `paused`、`share`、`rendering`（还没停下时为 `true`，这时 `pause` 的退出码为 1） |
 | `status` | `node`、`peers` |
 | `peers` | `peers`；`connect` 返回 `message` |
 | `settings` | `settings`：`name`、`share`、`idle_after_seconds`、`matching_id_set`、`pairing_pending`、`blender_path`、`active_profile`、`auto_start`、`silent_auto_start`、`project_storage`、`storage_mode`、`http_port`、`discovery_port`；加 `--show-matching-id` 时有 `matching_id` |
@@ -613,6 +639,7 @@ NAS 断开时任务保持原来的状态，帧停在 `pending`，恢复后自动
 | `本机的 Blender … 渲染不了这个 Blender … 工程` | 那台电脑的 Blender 版本不同，而且打不开工程，或缺少工程用到的节点、渲染引擎。其他电脑会继续渲染。给它装上工程所用的版本后运行 `workers <任务 ID> --retry <电脑>`，或用 `--remove` 移出 |
 | `本机的 Blender 无法启动` | 那台电脑的 Blender 损坏或缺少系统组件。其他电脑会继续渲染。在那台电脑上打开一次 Blender 确认，修好后运行 `workers <任务 ID> --retry <电脑>` |
 | `Blender 版本和工程不同，而且该电脑的 RenderMesh 较旧` | 把那台电脑更新到 0.3.0-nas.3 或更高版本。旧版本只接受与工程相同的 Blender |
-| `本机正在渲染`（更新时） | 等当前任务包完成，或先 `stop` 任务 |
+| `本机正在渲染`（更新时） | 等当前任务包完成，或先 `pause` 本机，更新后再 `unpause` |
+| `本机已停止渲染，打开左上角的开关后继续` | 有人关掉了开关或运行过 `pause`。用 `unpause` 恢复 |
 
 控制接口只接受本机回环地址，并检查数据目录里的凭证。不要把 `config.json` 放进脚本仓库。网络权限边界见[安全说明](SECURITY.md)。

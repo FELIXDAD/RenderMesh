@@ -1168,6 +1168,8 @@ Config ConfigStore::Load() {
         if (config.clusterToken.size() < 16)
             config.clusterToken = NewRandomHex(16);
         config.shareEnabled = data.value("share_enabled", false);
+        config.renderPaused = !config.shareEnabled && data.value("render_paused", false);
+        config.shareWhenResumed = data.value("share_when_resumed", false);
         config.idleAfterSeconds = std::clamp(data.value("idle_after_seconds", 180), 1, 86400);
         config.httpPort = std::clamp(data.value("http_port", 8391), 1024, 65535);
         config.discoveryPort = std::clamp(data.value("discovery_port", 8390), 1024, 65535);
@@ -1244,6 +1246,8 @@ bool ConfigStore::Save(const Config& config, std::wstring& error) {
         {"cluster_token", normalized.clusterToken},
         {"pairing_pending", normalized.pairingPending},
         {"share_enabled", normalized.shareEnabled},
+        {"render_paused", normalized.renderPaused},
+        {"share_when_resumed", normalized.shareWhenResumed},
         {"idle_after_seconds", normalized.idleAfterSeconds},
         {"http_port", normalized.httpPort},
         {"discovery_port", normalized.discoveryPort},

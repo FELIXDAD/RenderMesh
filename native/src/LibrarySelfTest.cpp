@@ -114,10 +114,12 @@ public:
         if (error.empty()) error = RejectBadResults();
         if (error.empty()) error = NeverBlockOtherJobs();
         if (error.empty()) error = RetryFailedFrames();
+        if (error.empty()) error = StopAtOnce("stop at once");
         if (error.empty()) error = MoveLocalFiles();
         if (error.empty()) error = StopOnChangedAsset();
         if (error.empty()) error = PauseWhileAway();
         if (error.empty()) error = DeleteOnlyOwnFiles();
+        if (error.empty()) error = StopAtOnceInLocalMode();
         if (origin_) origin_->Stop();
         if (worker_) worker_->Stop();
         return error;
@@ -181,7 +183,7 @@ private:
 
     std::string Submit(const std::string& name, std::wstring& error, int firstFrame = 1) {
         PreflightReport report;
-        if (!origin_->BeginLibraryPreparation(report.library, error)) return {};
+        if (!local_ && !origin_->BeginLibraryPreparation(report.library, error)) return {};
         report.passed = true;
         report.software = "blender";
         report.sourceProject = projects_ / L"shot.blend";
@@ -203,7 +205,7 @@ private:
         target.sceneName = "Scene";
         target.nodePath = {0};
         report.compositorOutputs.push_back(target);
-        report.library.assets.push_back(projects_ / L"tex" / L"wood.png");
+        if (!local_) report.library.assets.push_back(projects_ / L"tex" / L"wood.png");
         return origin_->CreatePreparedDraft(name, report, error);
     }
 
@@ -369,6 +371,98 @@ private:
 
     // Failed frames get three new tries on other computers, frames behind them
     // in the package do not fail, and all of it needs nobody who watches.
+    // Both computers are in the middle of a frame that takes very long.
+    std::wstring RenderLongFrames(const std::string& id) {
+        std::wstring error;
+        gMockFrameTime = 60000;
+        const bool rendering = origin_->StartFullRender(id, error) && WaitUntil([&] {
+            return origin_->CurrentActivity().rendering && worker_->CurrentActivity().rendering;
+        }, 30);
+        gMockFrameTime = 150;
+        return rendering ? std::wstring{}
+                         : L"两台电脑没有同时开始渲染：" + error + Describe(id);
+    }
+
+    bool BothAreFree(int seconds) const {
+        return WaitUntil([&] {
+            return origin_->AssignedCount() == 0 && worker_->AssignedCount() == 0;
+        }, seconds);
+    }
+
+    // Closing the switch, or "stop --now", does not wait for the current frame.
+    std::wstring StopAtOnce(const std::string& name) {
+        std::wstring error;
+        const std::string id = StartJob(name, 12, error);
+        if (id.empty()) return L"无法准备立即停止的测试：" + error;
+        if (error = RenderLongFrames(id); !error.empty()) return error;
+        Config config = worker_->GetConfig();
+        config.shareEnabled = false;  // as the switch does
+        if (!worker_->UpdateConfig(std::move(config), error) ||
+            !origin_->PauseRendering(true, error))
+            return L"不能停止本机渲染：" + error;
+        if (!BothAreFree(5)) return L"关闭开关后没有立即停止渲染：" + Describe(id);
+        if (!WaitForText(id, L"本机已停止渲染", 10))
+            return L"没有说明本机已停止渲染：" + origin_->Waiting(id).reason;
+        Sleep(1500);
+        if (origin_->AssignedCount() || worker_->AssignedCount() ||
+            ConfigStore(root_ / L"origin").Load().renderPaused != true)
+            return L"停止渲染后又接了新的帧";
+        if (!worker_->PauseRendering(false, error) || !worker_->GetConfig().shareEnabled)
+            return L"恢复渲染后没有恢复共享：" + error;
+        if (!WaitStage(id, JobStage::Completed, 60))
+            return L"放回队列的帧没有由其他电脑渲染完：" + Describe(id);
+        for (const auto& frame : origin_->FindJob(id)->frames)
+            if (frame.autoRetries || frame.assignedNodeId != "library-worker")
+                return L"立即停止被算成了失败，或停止的电脑仍在渲染：" + Describe(id);
+        if (!origin_->PauseRendering(false, error) || origin_->GetConfig().renderPaused ||
+            !origin_->GetConfig().shareEnabled)
+            return L"本机没有恢复渲染：" + error;
+
+        // Somebody opens the switch again at once: still no failed frame.
+        const std::string toggled = StartJob(name + " toggled", 8, error);
+        if (toggled.empty()) return L"无法准备快速开关的测试：" + error;
+        if (error = RenderLongFrames(toggled); !error.empty()) return error;
+        for (NodeApp* node : {origin_.get(), worker_.get()}) {
+            if (!node->PauseRendering(true, error)) return error;
+            Sleep(130);
+            if (!node->PauseRendering(false, error)) return error;
+        }
+        if (!WaitStage(toggled, JobStage::Completed, 60))
+            return L"快速关闭再打开后任务没有完成：" + Describe(toggled);
+        for (const auto& frame : origin_->FindJob(toggled)->frames)
+            if (frame.autoRetries) return L"快速关闭再打开被算成了失败：" + Describe(toggled);
+
+        const std::string stopped = StartJob(name + " again", 12, error);
+        if (stopped.empty()) return L"无法准备强制停止任务的测试：" + error;
+        if (error = RenderLongFrames(stopped); !error.empty()) return error;
+        if (!origin_->StopJob(stopped, error, true)) return error;
+        if (!BothAreFree(5)) return L"强制停止任务后电脑还在渲染：" + Describe(stopped);
+        if (origin_->FindJob(stopped)->stage != JobStage::Stopped)
+            return L"强制停止后任务状态不对：" + Describe(stopped);
+        if (!origin_->ResumeStoppedJob(stopped, error) ||
+            !WaitStage(stopped, JobStage::Completed, 60))
+            return L"强制停止的任务不能继续：" + error + Describe(stopped);
+        for (const auto& job : {id, toggled, stopped})
+            if (!origin_->DeleteJob(job, error)) return error;
+        return {};
+    }
+
+    // The same with projects that are copied to the computers.
+    std::wstring StopAtOnceInLocalMode() {
+        std::wstring error;
+        if (!worker_->UseLocalStorage(error)) return error;
+        if (!WaitUntil([&] {
+                for (const auto& peer : origin_->Peers())
+                    if (peer.nodeId == "library-worker")
+                        return peer.supportsProjectCache && peer.shareEnabled;
+                return false;
+            }, 30))
+            return L"切换到本地模式后电脑没有重新连接";
+        local_ = true;
+        error = StopAtOnce("local stop");
+        return error.empty() ? error : L"本地模式：" + error;
+    }
+
     // The files of this computer move to another folder in the middle of a job.
     std::wstring MoveLocalFiles() {
         std::wstring error, message;
@@ -545,6 +639,7 @@ private:
     SharedLibrary library_;
     std::unique_ptr<NodeApp> origin_, worker_;
     std::string finished_, deleted_;
+    bool local_ = false;
 };
 
 }  // namespace

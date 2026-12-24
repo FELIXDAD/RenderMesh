@@ -8,7 +8,7 @@
 
 RenderMesh 把动画分成多个帧任务，交给其他电脑渲染，再把图像收回提交电脑。每台电脑都可以提交任务，也可以提供算力。无需部署中心服务器。
 
-原生 C++ 桌面程序，当前版本 **0.4.0**。只有一个约 2 MB 的 `RenderMesh.exe`，不用安装，下载后直接运行。RenderMesh 本身不需要 Python 或 .NET；渲染需要单独安装 Blender。
+原生 C++ 桌面程序，当前版本 **0.4.1**。只有一个约 2 MB 的 `RenderMesh.exe`，不用安装，下载后直接运行。RenderMesh 本身不需要 Python 或 .NET；渲染需要单独安装 Blender。
 
 [下载 RenderMesh.exe](https://github.com/FELIXDAD/RenderMesh/releases/latest/download/RenderMesh.exe) · [版本说明](https://github.com/FELIXDAD/RenderMesh/releases/latest) · [使用指南](docs/USER_GUIDE.md) · [命令行](docs/CLI.md) · [从源码构建](docs/DEVELOPMENT.md) · [反馈问题](https://github.com/FELIXDAD/RenderMesh/issues)
 

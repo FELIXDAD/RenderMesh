@@ -228,6 +228,8 @@ bool MoveFolder(const fs::path& from, const fs::path& to, DWORD& error);
 #ifdef RM_DEV_TOOLS
 // The self-test has no NAS: treat folders on a local disk as network folders.
 void AllowLocalLibraryForSelfTest(bool allow);
+// Milliseconds that the mock renderer needs for one frame.
+inline std::atomic<int> gMockFrameTime{150};
 bool RunLibrarySelfTest(const fs::path& root, std::wstring& report);
 #endif  // RM_DEV_TOOLS
 

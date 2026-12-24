@@ -148,6 +148,8 @@ std::optional<fs::path> ManagedJobDirectory(
     return candidate;
 }
 
+constexpr wchar_t kStoppedHere[] = L"该电脑已停止渲染，没渲完的帧重新分配";
+
 constexpr std::array<std::wstring_view, 7> kManagedStorageDirectories = {
     L"jobs", L"cache", L"incoming", L"preflight", L"inspection",
     L"previews", L"failed-results",
@@ -2199,9 +2201,28 @@ struct NodeApp::Impl {
     // Set while the files of this computer move: it takes no new work.
     std::atomic<bool> holdWork{false};
 
+    // Config::renderPaused, for the threads that look at it all the time.
+    std::atomic<bool> paused{false};
+    // Packages that must end without completing their current frame.
+    std::set<std::string> packagesToEnd;  // workMutex
+
+    bool TakesNoWork() const { return holdWork.load() || paused.load(); }
+
     bool TakeWorker() {
         int expected = 0;
-        return !holdWork.load() && workerAssigned.compare_exchange_strong(expected, 1);
+        return !TakesNoWork() && workerAssigned.compare_exchange_strong(expected, 1);
+    }
+
+    void EndPackageNow(const std::string& packageId) {
+        std::scoped_lock lock(workMutex);
+        if (packagesToEnd.size() >= 4096) packagesToEnd.clear();
+        packagesToEnd.insert(packageId);
+    }
+
+    bool MustEndNow(const std::string& packageId) {
+        if (paused.load()) return true;
+        std::scoped_lock lock(workMutex);
+        return packagesToEnd.contains(packageId);
     }
     std::atomic<bool> stopRequested{false};
     std::map<std::string, std::shared_ptr<std::atomic<bool>>> jobCancellations;
@@ -2806,6 +2827,7 @@ struct NodeApp::Impl {
         std::scoped_lock lock(workMutex);
         cancelledPackages.erase(packageId);
         packageAbortSignals.erase(packageId);
+        packagesToEnd.erase(packageId);
     }
 
     std::string CurrentTaskId() {
@@ -3728,6 +3750,7 @@ struct NodeApp::Impl {
                 FindRenderSoftwareProfile(config, config.lastRenderSoftwareProfileId);
             json value = {
                 {"name", config.nodeName}, {"share", config.shareEnabled},
+                {"paused", config.renderPaused},
                 {"idle_after_seconds", config.idleAfterSeconds},
                 {"matching_id_set", IsInviteCode(config.inviteCode)},
                 {"pairing_pending", config.pairingPending},
@@ -3848,6 +3871,25 @@ struct NodeApp::Impl {
             if (!applySettings(std::move(config), error)) return failure(response, error);
             reply(response, {{"ok", true}, {"id", id},
                              {"profiles", profilesJson(owner->GetConfig())}});
+        });
+        // The switch at the top left of the window does the same.
+        server.Post("/v5/local/rendering", [=, this](const http::Request& request,
+                                                       http::Response& response) {
+            if (!localControl(request, response)) return;
+            const json body = json::parse(request.body, nullptr, false);
+            if (!body.is_object() || !body.contains("paused") || !body["paused"].is_boolean())
+                return failure(response, L"请求无效", 422);
+            std::wstring error;
+            if (!owner->PauseRendering(body["paused"].get<bool>(), error))
+                return failure(response, error);
+            if (const HostHooks host = Hooks(); host.settingsChanged) host.settingsChanged();
+            // Blender ends within a second. A NAS that is away can delay the rest.
+            for (int step = 0; step < 100 && paused.load() && workerAssigned.load() != 0; ++step)
+                Sleep(100);
+            const Config config = owner->GetConfig();
+            reply(response, {{"ok", true}, {"paused", config.renderPaused},
+                             {"share", config.shareEnabled},
+                             {"rendering", workerAssigned.load() != 0}});
         });
         server.Post("/v5/local/storage-move", [=, this](const http::Request& request,
                                                           http::Response& response) {
@@ -4057,7 +4099,7 @@ struct NodeApp::Impl {
                     {"version", kRenderMeshAppVersion}, {"http_port", config.httpPort},
                     {"matching_id", config.inviteCode},
                     {"pairing_pending", config.pairingPending},
-                    {"share", config.shareEnabled},
+                    {"share", config.shareEnabled}, {"paused", config.renderPaused},
                     {"idle_seconds", static_cast<int>(IdleSeconds())},
                     {"idle_after_seconds", config.idleAfterSeconds},
                     {"renderer_ready", !renderer.empty()},
@@ -4138,7 +4180,7 @@ struct NodeApp::Impl {
             } else if (action == "start") {
                 ok = owner->StartFullRender(id, error);
             } else if (action == "stop") {
-                ok = owner->StopJob(id, error);
+                ok = owner->StopJob(id, error, body.value("now", false));
             } else if (action == "resume") {
                 ok = owner->ResumeStoppedJob(id, error);
             } else if (action == "retry") {
@@ -4335,6 +4377,7 @@ struct NodeApp::Impl {
                     currentTaskId, packageId, currentPackageHasStartedFrame);
             }
             CancelPackage(packageId, abortBeforeFirstFrame);
+            if (request.get_header_value("X-RM-Now") == "1") EndPackageNow(packageId);
             fs::path marker = owner->ProjectStorageDir() / L"incoming" /
                 Utf8ToWide(packageId) /
                               L"outputs" / L"stop-after-current";
@@ -6373,7 +6416,7 @@ struct NodeApp::Impl {
     // Requires stateMutex.
     bool CanTakeLocked(const RenderJob& job, const FrameTask& frame) const {
         if (AvailablePeerLocked(&job, &frame)) return true;
-        if (workerAssigned.load() != 0 || holdWork.load() ||
+        if (workerAssigned.load() != 0 || TakesNoWork() ||
             Avoids(frame, owner->GetConfig().nodeId))
             return false;
         if (job.Library()) {
@@ -6473,7 +6516,10 @@ struct NodeApp::Impl {
         }
         if (notes.size() > 6)
             reason += L"；还有 " + std::to_wstring(notes.size() - 6) + L" 台";
-        if (workerAssigned.load() != 0)
+        if (paused.load())
+            reason += (reason.empty() ? L"" : L"；") +
+                std::wstring(L"本机已停止渲染，打开左上角的开关后继续");
+        else if (workerAssigned.load() != 0)
             reason += (reason.empty() ? L"" : L"；") + std::wstring(L"本机正在渲染其他任务");
         else if (OnlyAvoidingLocked(job, owner->GetConfig().nodeId))
             reason += (reason.empty() ? L"" : L"；") +
@@ -7079,7 +7125,7 @@ struct NodeApp::Impl {
                     jobCopy = jobs[selected];
                     const size_t wantedFrames = std::clamp(
                         jobs[selected].packageSize, size_t{1}, size_t{20});
-                    const bool localBusy = workerAssigned.load() != 0 || holdWork.load();
+                    const bool localBusy = workerAssigned.load() != 0 || TakesNoWork();
                     const auto now = std::chrono::steady_clock::now();
                     for (size_t f = 0; f < jobs[selected].frames.size() &&
                          frameIndices.size() < wantedFrames; ++f) {
@@ -7617,6 +7663,14 @@ struct NodeApp::Impl {
         return false;
     }
 
+#ifdef RM_DEV_TOOLS
+    // False when the renderer was ended in the middle of the frame.
+    static bool MockFrame(const std::atomic<bool>& end) {
+        for (int left = gMockFrameTime.load(); left > 0 && !end.load(); left -= 10) Sleep(10);
+        return !end.load();
+    }
+#endif  // RM_DEV_TOOLS
+
     // Renders one package of a library job. Blender opens the project from the
     // NAS and writes images to work/<package>/ in the job folder; this computer
     // keeps only the script, the progress file and the log.
@@ -7725,7 +7779,10 @@ struct NodeApp::Impl {
 
         const LibraryStatus status = CurrentLibraryStatus();
         AssetVerdict verdict;
-        if (item.remote && PackageCancelled(item.packageId)) {
+        if (MustEndNow(item.packageId)) {
+            rest = LibraryOutcome::Retry;
+            restError = kStoppedHere;
+        } else if (item.remote && PackageCancelled(item.packageId)) {
             rest = LibraryOutcome::Retry;
             restError = L"任务包已由提交方停止";
         } else if (!owner->mockRenderer_ && item.remote &&
@@ -7757,11 +7814,15 @@ struct NodeApp::Impl {
             // does not end it.
             std::atomic<bool> packageStop = false;
             std::atomic<bool> packageDone = false;
+            std::atomic<bool> released = false;
             std::thread watcher([&] {
                 while (!packageDone.load()) {
                     if (holdWork.load() && !finishCurrentThenStop.exchange(true))
                         WriteFileText(item.outputDir / L"stop-after-current", "stop");
-                    if (stopRequested.load() ||
+                    // Remembered, because the user can open the switch again
+                    // before this package is cleaned up.
+                    if (MustEndNow(item.packageId)) released = true;
+                    if (stopRequested.load() || released.load() ||
                         CurrentLibraryStatus().health == LibraryHealth::Missing)
                         packageStop = true;
                     Sleep(100);
@@ -7781,7 +7842,7 @@ struct NodeApp::Impl {
                     FrameRenderTiming timing;
                     timing.startedAt = std::chrono::system_clock::now();
                     frameStarted(frame.frame, timing.startedAt);
-                    Sleep(150);
+                    if (!MockFrame(packageStop)) break;
                     // The self-test says how many times this frame fails.
                     const fs::path fault = library.root.parent_path() /
                         (L"mock-fault-" + std::to_wstring(frame.frame) + L".txt");
@@ -7843,7 +7904,10 @@ struct NodeApp::Impl {
             watcher.join();
             if (rest == LibraryOutcome::Failed && reportedFrames.size() < item.frames.size()) {
                 restError = result.error;
-                if (stopRequested.load() || finishCurrentThenStop.load()) {
+                if (released.load() || MustEndNow(item.packageId)) {
+                    rest = LibraryOutcome::Retry;
+                    restError = kStoppedHere;
+                } else if (stopRequested.load() || finishCurrentThenStop.load()) {
                     rest = LibraryOutcome::Retry;
                 } else if (!rendered) {
                     ClassifyLibraryFailure(library, manifest, item.softwareVersion,
@@ -7878,6 +7942,7 @@ struct NodeApp::Impl {
         else
             LogWarning("library package ended early; package=" + item.packageId + "; outcome=" +
                        LibraryOutcomeName(rest) + "; " + WideToUtf8(restError));
+        ForgetCancelledPackage(item.packageId);
         if (!item.remote) return;
         ContributionRecord record;
         record.packageId = item.packageId;
@@ -7894,7 +7959,6 @@ struct NodeApp::Impl {
         record.startedAt = packageStartedAt;
         record.endedAt = std::chrono::system_clock::now();
         RecordContribution(std::move(record));
-        ForgetCancelledPackage(item.packageId);
     }
 
     // Decides whether a failed Blender run is the fault of the project, of this
@@ -8265,7 +8329,19 @@ struct NodeApp::Impl {
                 PersistJobs(item.jobId);
                 Notify();
             };
-            if (item.remote && PackageCancelled(cancellationId)) {
+            std::atomic<bool> packageStop = false;
+            std::atomic<bool> packageDone = false;
+            std::atomic<bool> released = MustEndNow(cancellationId);
+            std::thread watcher([&] {
+                while (!packageDone.load()) {
+                    if (MustEndNow(cancellationId)) released = true;
+                    if (stopRequested.load() || released.load()) packageStop = true;
+                    Sleep(50);
+                }
+            });
+            if (released.load()) {
+                // Stopped before Blender started.
+            } else if (item.remote && PackageCancelled(cancellationId)) {
                 renderError = L"任务包已由提交方停止";
                 retryAfterIdle = true;
             } else if (!owner->mockRenderer_ && item.remote &&
@@ -8286,6 +8362,7 @@ struct NodeApp::Impl {
                             renderError = L"任务包在首帧开始前已停止";
                             break;
                         }
+                        if (MustEndNow(cancellationId)) break;
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     }
                 }
@@ -8303,7 +8380,7 @@ struct NodeApp::Impl {
                     FrameRenderTiming timing;
                     timing.startedAt = std::chrono::system_clock::now();
                     reportFrameStarted(frame.frame, timing.startedAt);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                    if (!MockFrame(packageStop)) break;
                     fs::path output = item.outputDir /
                         (L"frame_" + std::to_wstring(frame.frame) +
                          Utf8ToWide(item.outputExtension));
@@ -8361,7 +8438,7 @@ struct NodeApp::Impl {
                 request.outputExtension = item.outputExtension;
                 request.outputs = item.compositorOutputs;
                 request.stopAfterCurrentOnActivity = item.remote;
-                request.stop = &stopRequested;
+                request.stop = &packageStop;
                 request.finishCurrentThenStop = &finishCurrentThenStop;
                 request.abortBeforeFirstFrame = abortBeforeFirstFrame.get();
                 request.frameStarted = reportFrameStarted;
@@ -8372,7 +8449,7 @@ struct NodeApp::Impl {
                 bool rendered = adapter->RenderPackage(request, result);
                 if (ShouldRetryQuickEmptyPackage(
                         item.remote, rendered, result.completed.empty(),
-                        finishCurrentThenStop.load(), stopRequested.load(),
+                        finishCurrentThenStop.load(), packageStop.load(),
                         PackageCancelled(cancellationId),
                         std::chrono::steady_clock::now() - renderStartedAt, result.error)) {
                     LogWarning("renderer exited without a frame; retrying package once; package=" +
@@ -8385,6 +8462,14 @@ struct NodeApp::Impl {
                 frameLogs = std::move(result.frameLogs);
                 renderError = std::move(result.error);
                 retryAfterIdle = finishCurrentThenStop.load();
+            }
+            packageDone = true;
+            watcher.join();
+            // The frames that did not complete are not failures.
+            if (MustEndNow(cancellationId)) released = true;
+            if (released.load()) {
+                retryAfterIdle = true;
+                renderError = kStoppedHere;
             }
             if (item.remote) {
                 for (const auto& frame : item.frames) {
@@ -8492,8 +8577,19 @@ struct NodeApp::Impl {
                                 jobCancelled.get());
                         }
                         if (frame->state == TaskState::Stopped) continue;
-                        frame->state = frameSuccess ? TaskState::Completed : TaskState::Failed;
                         frame->assignedPackageId.clear();
+                        if (released.load() && output == outputs.end()) {
+                            frame->state = TaskState::Pending;
+                            frame->error = WideToUtf8(renderError);
+                            frame->assignedNodeId.clear();
+                            frame->assignedNodeName.clear();
+                            frame->assignedAt = {};
+                            frame->attemptToken.clear();
+                            frame->startedAt = {};
+                            frame->endedAt = {};
+                            continue;
+                        }
+                        frame->state = frameSuccess ? TaskState::Completed : TaskState::Failed;
                         if (frameSuccess) {
                             frame->output = publishedPrimary;
                             frame->artifacts = PublishedArtifactPaths(
@@ -8510,6 +8606,7 @@ struct NodeApp::Impl {
                 std::error_code ignored;
                 fs::remove_all(item.outputDir, ignored);
             }
+            if (!item.remote) ForgetCancelledPackage(cancellationId);
             {
                 std::scoped_lock lock(currentTaskMutex);
                 currentTaskId.clear();
@@ -8539,6 +8636,7 @@ NodeApp::NodeApp(ConfigStore store, Config config, bool mockRenderer,
                  std::chrono::milliseconds assignmentGrace)
     : impl_(std::make_unique<Impl>(this, assignmentGrace)), store_(std::move(store)),
       config_(std::move(config)), mockRenderer_(mockRenderer) {
+    impl_->paused = config_.renderPaused;
     impl_->LoadJobs();
     impl_->LoadContributions();
     impl_->LoadPendingCleanups();
@@ -8686,6 +8784,12 @@ bool NodeApp::UpdateConfig(Config config, std::wstring& error) {
     const bool libraryChanged = config.storageMode != current.storageMode ||
         config.sharedLibraryId != current.sharedLibraryId ||
         config.sharedLibraryPath != current.sharedLibraryPath;
+    // Closing the switch ends the work of this computer at once.
+    if (current.shareEnabled && !config.shareEnabled) {
+        config.renderPaused = true;
+        config.shareWhenResumed = true;
+    }
+    if (config.shareEnabled) config.renderPaused = false;
     const bool matchingIdChanged = config.inviteCode != current.inviteCode;
     if (matchingIdChanged) {
         std::string reconnectEndpoint = current.manualPeerEndpoint;
@@ -8743,6 +8847,10 @@ bool NodeApp::UpdateConfig(Config config, std::wstring& error) {
         std::scoped_lock lock(configMutex_);
         config_ = config;
     }
+    impl_->paused = config.renderPaused;
+    if (config.renderPaused != current.renderPaused)
+        LogInfo(config.renderPaused ? "rendering on this computer stopped by the user"
+                                    : "rendering on this computer allowed again");
     if (matchingIdChanged) {
         std::scoped_lock lock(impl_->stateMutex);
         impl_->peers.clear();
@@ -8778,6 +8886,15 @@ bool NodeApp::UpdateConfig(Config config, std::wstring& error) {
     impl_->Notify();
     LogInfo("settings updated for node " + config.nodeId);
     return true;
+}
+
+bool NodeApp::PauseRendering(bool paused, std::wstring& error) {
+    Config config = GetConfig();
+    if (config.renderPaused == paused) return true;
+    if (paused) config.shareWhenResumed = config.shareEnabled;
+    config.renderPaused = paused;
+    config.shareEnabled = !paused && config.shareWhenResumed;
+    return UpdateConfig(std::move(config), error);
 }
 
 bool NodeApp::ConfigureLibrary(const fs::path& folder, std::wstring& result) {
@@ -9135,12 +9252,13 @@ bool NodeApp::DeleteContributionHistory(
     return true;
 }
 
-bool NodeApp::StopJob(const std::string& jobId, std::wstring& error) {
+bool NodeApp::StopJob(const std::string& jobId, std::wstring& error, bool now) {
     if (!SafeId(jobId)) {
         error = L"任务 ID 无效";
         return false;
     }
     std::vector<fs::path> stopMarkers;
+    std::set<std::string> localPackages;
     struct RemoteCancellation {
         std::string address;
         int port = 0;
@@ -9149,7 +9267,7 @@ bool NodeApp::StopJob(const std::string& jobId, std::wstring& error) {
     std::vector<RemoteCancellation> remoteCancellations;
     std::set<std::string> remoteKeys;
     bool found = false;
-    auto now = std::chrono::system_clock::now();
+    const auto endedAt = std::chrono::system_clock::now();
     std::string localNodeId = GetConfig().nodeId;
     // Publish/copy operations may hold stateMutex to fence a lease. Signal them
     // first through the independent cancellation map so StopJob never waits for
@@ -9165,11 +9283,13 @@ bool NodeApp::StopJob(const std::string& jobId, std::wstring& error) {
                     frame.state == TaskState::Stopped)
                     continue;
                 if (!frame.assignedPackageId.empty() &&
-                    frame.assignedNodeId == localNodeId)
+                    frame.assignedNodeId == localNodeId) {
+                    localPackages.insert(frame.assignedPackageId);
                     stopMarkers.push_back(ProjectStorageDir() / L"jobs" /
                         Utf8ToWide(job.id) / L"packages" /
                                           Utf8ToWide(frame.assignedPackageId) /
                                           L"stop-after-current");
+                }
                 if (!frame.assignedPackageId.empty() &&
                     !frame.assignedNodeId.empty() && frame.assignedNodeId != localNodeId) {
                     auto peer = impl_->peers.find(frame.assignedNodeId);
@@ -9184,7 +9304,7 @@ bool NodeApp::StopJob(const std::string& jobId, std::wstring& error) {
                     }
                 }
                 frame.state = TaskState::Stopped;
-                frame.endedAt = now;
+                frame.endedAt = endedAt;
                 frame.assignedAt = {};
                 frame.attemptToken.clear();
                 frame.error.clear();
@@ -9202,12 +9322,16 @@ bool NodeApp::StopJob(const std::string& jobId, std::wstring& error) {
         fs::create_directories(marker.parent_path(), ignored);
         WriteFileText(marker, "stop");
     }
+    if (now)
+        for (const auto& packageId : localPackages) impl_->EndPackageNow(packageId);
     Config config = GetConfig();
     for (const auto& cancellation : remoteCancellations) {
         http::Headers headers = {
             {"X-RM-Token", config.clusterToken},
             {"X-RM-Package", cancellation.packageId},
         };
+        // Computers before 0.4.1 ignore this and complete the current frame.
+        if (now) headers.emplace("X-RM-Now", "1");
         auto result = PostEmpty(cancellation.address, cancellation.port, "/v3/cancel",
                                 headers, &impl_->stopRequested);
         if (!result || result->status != 202)

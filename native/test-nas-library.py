@@ -1,7 +1,7 @@
 """End-to-end test of the company NAS mode with a real NAS and real Blender.
 
 Usage: python test-nas-library.py <RenderMesh-dev.exe> <blender.exe> <nas folder> <local folder>
-                                  [main|changed|outage|queue|retry|local|versions] [<other blender.exe>]
+                                  [main|changed|outage|queue|retry|local|stop|versions] [<other blender.exe>]
 
 <nas folder> needs a mapped drive letter, for example Z:\\_RenderMesh_test. The
 test writes only to a new subfolder of it and to a new subfolder of <local
@@ -11,6 +11,8 @@ folder>. "queue" checks that a job that cannot start never stops the next one; w
 and starts the full render without anybody who waits for the test frames.
 "local" moves the local files of a computer in the middle of a job, and checks that
 Blender writes its temporary files there and not to the Windows TEMP folder.
+"stop" closes the work of a computer in the middle of a long frame ("pause",
+"stop all --now") and checks that Blender ends at once and no frame counts as failed.
 "versions" needs a second Blender version for the second node.
 Two isolated nodes run on this computer: one selects the library with
 the drive letter, the other one with \\\\server\\share. They use their own data
@@ -532,6 +534,62 @@ def part_local(farm):
     farm.no_local_copies()
 
 
+def part_stop(farm):
+    """Nobody waits for the current frame when a computer must be free now."""
+    slow = farm.variant('slow.blend', "scene.render.engine = 'CYCLES'\nscene.cycles.device = 'CPU'\n"
+                        'scene.cycles.use_adaptive_sampling = False\nscene.cycles.samples = 1000000\n'
+                        'scene.cycles.time_limit = 12\nscene.render.threads_mode = "FIXED"\n'
+                        'scene.render.threads = 2')
+    key = farm.add(slow, 'long frames', '1-5', '1')
+    farm.wait(key, {'test_completed'})
+    names = {'NAS-ORIGIN': farm.origin, 'NAS-WORKER': farm.worker}
+
+    def both_render():
+        rows = farm.job(key)['frames']
+        return {row['node'] for row in rows if row['state'] == 'rendering'} == set(names)
+
+    def blenders(node):
+        text = subprocess.run(
+            ['powershell', '-NoProfile', '-Command', 'Get-CimInstance Win32_Process -Filter '
+             '"name=\'blender.exe\'" | ForEach-Object CommandLine'],
+            capture_output=True, timeout=60).stdout.decode('utf-8', 'replace')
+        return text.lower().count((os.path.basename(farm.local) + os.sep +
+                                   os.path.basename(node.data)).lower())
+
+    def pause(node, name):
+        check(blenders(node) > 0, f'Blender runs on {name}')
+        began = time.time()
+        state = node.run('pause')
+        seconds = time.time() - began
+        check(state['paused'] and not state['share'] and not state['rendering'] and seconds < 5,
+              f'{name} is free after {seconds:.1f} s', state)
+        check(blenders(node) == 0, f'no Blender is left on {name}')
+
+    farm.origin.run('start', key)
+    wait_until(both_render, 'both computers are in the middle of a frame')
+    pause(farm.worker, 'NAS-WORKER')
+    pause(farm.origin, 'NAS-ORIGIN')
+    job = farm.job(key)
+    check(job['stage'] == 'rendering' and job['frames_failed'] == 0 and
+          sum(row['state'] == 'pending' for row in job['frames']) >= 3,
+          'the frames went back to the queue', job)
+    wait_until(lambda: '本机已停止渲染' in farm.job(key).get('waiting', ''),
+               'the job tells why it waits')
+    for node in names.values():
+        state = node.run('unpause')
+        check(state['share'] and not state['paused'], 'the computer renders and shares again', state)
+    wait_until(both_render, 'both computers render again')
+    began = time.time()
+    check(farm.origin.run('stop', 'all', '--now')['stopped'] == [key], 'the job is stopped')
+    wait_until(lambda: not any(node.run('status')['node']['assigned'] for node in names.values()),
+               'both computers are free')
+    check(time.time() - began < 6, f'this took {time.time() - began:.1f} s')
+    farm.origin.run('resume', key)
+    job = farm.wait(key, {'completed', 'failed'})
+    check(job['stage'] == 'completed' and all(row['retries'] == 0 for row in job['frames']),
+          'the stopped job goes on and completes', job)
+
+
 def part_versions(farm):
     # The second node has another Blender version. The audio file exists only
     # until the submission, as on a disk of the artist's computer.
@@ -644,7 +702,7 @@ def main():
             part_queue(farm, '--reproduce' in sys.argv)
         else:
             {'main': part_main, 'changed': part_changed, 'outage': part_outage,
-             'retry': part_retry, 'local': part_local, 'versions': part_versions}[part](farm)
+             'retry': part_retry, 'local': part_local, 'stop': part_stop, 'versions': part_versions}[part](farm)
         print(f'NAS_LIBRARY_OK {part}', flush=True)
         done = True
     except BaseException:

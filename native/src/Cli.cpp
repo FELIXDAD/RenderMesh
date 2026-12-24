@@ -127,7 +127,7 @@ COMMANDS
   job <job-id>        Show one job and the status of each frame.
   log <job-id>        Show the Blender log of one frame.
   output <job-id>     Show the output folder and the images of a job.
-  stop <job-id>       Stop a job. Complete frames stay complete.
+  stop <job-id>|all   Stop a job, or all jobs. Complete frames stay complete.
   resume <job-id>     Render the stopped frames of a job again.
   retry <job-id>      Render the failed frames of a job again.
   priority <job-id>   Change the priority of a job.
@@ -136,6 +136,8 @@ COMMANDS
   delete <job-id>     Stop a job and remove its files from the project storage.
 
   This computer
+  pause               Stop all rendering on this computer at once.
+  unpause             Let this computer render again.
   serve               Run this computer as a node without the desktop window.
   status              Show this computer and the other computers in the farm.
   settings            Show or change the settings of this computer.
@@ -237,6 +239,7 @@ RenderMesh.exe settings set [<options>] [--json]
   Options of "settings set":
   --name <name>          The name that other computers see.
   --share on|off         Render frames for other computers. The default is off.
+                         A change from on to off has the effect of "pause".
   --idle <seconds>       Accept frames after this time without mouse and
                          keyboard input. Use 1 to 86400. The default is 180.
   --matching-id <id>|new The six digits that connect the computers of a farm.
@@ -336,9 +339,28 @@ RenderMesh.exe contributions clear <package-id>|all [--json]
                        frame failed or the job stopped.
   --timeout <seconds>  Wait no longer than this time.
 )"},
-    {"stop", R"(RenderMesh.exe stop <job-id> [--json]
-  Stop a job. Complete frames stay complete.
+    {"stop", R"(RenderMesh.exe stop <job-id>|all [--now] [--json]
+  Stop a job on all computers. Complete frames stay complete.
   A computer that renders a frame completes that frame and then stops.
+  "all" stops all jobs of this computer that render or wait for a computer.
+  Use "resume <job-id>" to continue a job.
+  --now               Do not complete the current frames. Blender ends at once
+                      on this computer and on other computers with version 0.4.1
+                      or later. "resume" renders these frames again.
+)"},
+    {"pause", R"(RenderMesh.exe pause [--json]
+  Stop all rendering on this computer at once. The command does not wait for
+  the current frame. The switch at the top left of the window does the same.
+  The frames that are not complete go back to their jobs, and other computers
+  render them. This is not a failure of the frames.
+  This computer then takes no frames, also not from its own jobs, until you run
+  "unpause" or open the switch. It stays paused after a restart.
+  Jobs of this computer continue on the other computers. Use "stop all --now"
+  to stop these jobs too.
+)"},
+    {"unpause", R"(RenderMesh.exe unpause [--json]
+  Let this computer render again after "pause" or after somebody closed the
+  switch. The sharing with other computers is as it was before.
 )"},
     {"resume", R"(RenderMesh.exe resume <job-id> [--wait] [--timeout <seconds>] [--json]
   Render the stopped frames of a job again.
@@ -430,7 +452,8 @@ const std::set<std::string> kValueOptions = {
     "--output", "--timeout", "--frame", "--tail", "--add", "--remove", "--retry", "--share",
     "--idle", "--matching-id", "--blender", "--auto-start", "--silent-start", "--path"};
 const std::set<std::string> kFlagOptions = {
-    "--json", "--ignore-warnings", "--wait", "--then-start", "--show-matching-id"};
+    "--json", "--ignore-warnings", "--wait", "--then-start", "--now",
+    "--show-matching-id"};
 
 Arguments Parse(int count, LPWSTR* values) {
     Arguments arguments;
@@ -922,6 +945,8 @@ int JobAction(const Arguments& arguments, Reporter& reporter, LocalNode& node,
         if (const auto folder = arguments.Option("--output"); !folder.empty())
             body["output"] = WideToUtf8(fs::absolute(folder).wstring());
         body["start_after_test"] = arguments.flags.contains("--then-start");
+    } else if (action == "stop") {
+        body["now"] = arguments.flags.contains("--now");
     } else if (action == "retry") {
         if (const auto frame = arguments.Option("--frame"); !frame.empty()) {
             if (!ParseInt(frame, number))
@@ -1365,7 +1390,7 @@ int RunCommandLine(int count, LPWSTR* values) {
         {"start", 1}, {"stop", 1}, {"resume", 1}, {"retry", 1}, {"delete", 1}, {"wait", 1},
         {"log", 1}, {"output", 1}, {"workers", 1}, {"priority", 2}, {"save", 2},
         {"storage", -1}, {"settings", -1}, {"profiles", -1}, {"peers", -1}, {"update", -1},
-        {"contributions", -1}};
+        {"contributions", -1}, {"pause", 0}, {"unpause", 0}};
     const auto expected = known.find(command);
     if (expected == known.end())
         return reporter.Failure(kExitUsage, "There is no command \"" + command +
@@ -1413,7 +1438,8 @@ int RunCommandLine(int count, LPWSTR* values) {
             "Version:    " + self.value("version", "") + "\n" +
             "Matching ID set" +
                 (self.value("pairing_pending", false) ? " (waiting for pairing)" : "") + "\n" +
-            "Sharing:    " + (self.value("share", false) ? "on" : "off") + ", idle " +
+            "Sharing:    " + (self.value("share", false) ? "on"
+                : self.value("paused", false) ? "off, rendering is paused" : "off") + ", idle " +
                 std::to_string(self.value("idle_seconds", 0)) + " s of " +
                 std::to_string(self.value("idle_after_seconds", 0)) + " s\n" +
             "Renderer:   " + (self.value("renderer_ready", false)
@@ -1425,6 +1451,19 @@ int RunCommandLine(int count, LPWSTR* values) {
             text += PeerLine(peer);
         if (reply["peers"].empty()) text += "Peer:       none found\n";
         return reporter.Success(reply, text);
+    }
+    if (command == "pause" || command == "unpause") {
+        int exitCode = 0;
+        auto result = Request(node, reporter, "POST", "/v5/local/rendering",
+                              {{"paused", command == "pause"}}, exitCode);
+        if (!result) return exitCode;
+        if (command == "unpause")
+            return reporter.Success(*result, "This computer can render again.\n");
+        if (result->value("rendering", false))
+            return reporter.Failure(kExitFailed, "This computer takes no new frames, but the "
+                                    "current work did not end in 10 seconds.");
+        return reporter.Success(*result, "This computer stopped rendering. Its frames went back "
+                                "to their jobs.\n");
     }
     if (command == "jobs") {
         if (!node.Call("GET", "/v5/local/jobs", {}, reply, error, code))
@@ -1448,6 +1487,25 @@ int RunCommandLine(int count, LPWSTR* values) {
     if (command == "log") return FrameLog(arguments, reporter, node, id);
     if (command == "output") return JobOutput(reporter, node, id);
     if (command == "workers") return Workers(arguments, reporter, node, id);
+    if (command == "stop" && id == "all") {
+        int exitCode = 0;
+        auto jobs = Request(node, reporter, "GET", "/v5/local/jobs", {}, exitCode);
+        if (!jobs) return exitCode;
+        json stopped = json::array();
+        std::string text;
+        for (const auto& job : (*jobs)["jobs"]) {
+            const std::string stage = job.value("stage", "");
+            if (stage != "testing" && stage != "rendering") continue;
+            if (!Request(node, reporter, "POST", "/v5/local/job-action",
+                         {{"action", "stop"}, {"id", job.value("id", "")},
+                          {"now", arguments.flags.contains("--now")}}, exitCode, 120))
+                return exitCode;
+            stopped.push_back(job.value("id", ""));
+            text += "Stopped:    " + job.value("id", "") + "  " + job.value("name", "") + "\n";
+        }
+        return reporter.Success({{"stopped", stopped}},
+                                text.empty() ? "No job renders.\n" : text);
+    }
     return JobAction(arguments, reporter, node, command, id, output);
 }
 

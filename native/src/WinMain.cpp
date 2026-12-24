@@ -3729,7 +3729,8 @@ std::wstring CurrentTrayStatusText() {
             std::to_wstring(completed) + L" / " + std::to_wstring(job.frames.size()) + L" 帧";
     }
     const Config config = gApp->GetConfig();
-    return config.shareEnabled ? L"已就绪 · 等待空闲任务" : L"已就绪 · 算力共享已关闭";
+    return config.renderPaused ? L"本机已停止渲染"
+        : config.shareEnabled ? L"已就绪 · 等待空闲任务" : L"已就绪 · 算力共享已关闭";
 }
 
 bool UpdateTrayIcon() {
@@ -3806,7 +3807,7 @@ void ShowTrayContextMenu() {
     const bool sharing = gApp->GetConfig().shareEnabled;
     AppendMenuW(menu, MF_STRING | (sharing ? MF_CHECKED : 0),
                 ID_TRAY_TOGGLE_SHARE,
-                sharing ? L"关闭算力共享" : L"开启算力共享");
+                sharing ? L"立即停止本机渲染" : L"开启算力共享");
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"退出 RenderMesh");
     POINT point{};
     GetCursorPos(&point);
@@ -3972,6 +3973,7 @@ void RefreshLists() {
             {
                 Utf8ToWide(config.nodeName) + L"（本机）",
                 L"已信任",
+                config.renderPaused ? L"已停止渲染" :
                 LocalComputeStatusText(localBlenderReady, config.shareEnabled,
                                        localIdle, assigned, localActivity.rendering),
                 WorkerActivityText(localActivity, assigned),
@@ -8020,6 +8022,13 @@ void WriteUiMetricsReport() {
     const bool trayToggleRestored = trayToggleApplied &&
         ToggleSharingFromTray(trayRestoreError) &&
         gApp->GetConfig().shareEnabled == sharingBeforeTrayProbe;
+    if (!sharingBeforeTrayProbe) {
+        // A switch that the user closed pauses the computer; this one was
+        // only closed from the beginning.
+        Config restored = gApp->GetConfig();
+        restored.renderPaused = false;
+        gApp->UpdateConfig(std::move(restored), trayRestoreError);
+    }
     UpdateWindow(share);
     const bool trayShareToggleRepaintsMainSwitch =
         trayToggleChangedConfig && trayToggleInvalidated && trayToggleRestored;
@@ -10109,6 +10118,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
                     LoadConfigIntoUi();
                     InvalidateRect(Item(ID_SHARE), nullptr, TRUE);
                     RefreshLists();
+                    if (config.shareEnabled) SetStatusText(L"本机可以渲染，空闲时会接收任务。");
+                    else SetStatusText(L"本机已立即停止渲染，没渲完的帧放回队列。打开开关后继续。");
                     break;
                 }
                 case ID_AUTO_START: {
