@@ -327,7 +327,7 @@ stop <job-id>|all [--now]
 resume <job-id> [--wait] [--timeout <seconds>]
 ```
 
-`start` 在任务处于 `test_completed` 时渲染全部帧。任务还在 `testing` 时也可以执行，测试帧全部成功后自动开始，效果和 `test --then-start` 相同。`stop` 等正在渲染的那一帧完成后停止，已完成的帧保留；加 `--now` 就立即停止，见[立即停止渲染](#pause-和-unpause立即停止渲染)。`resume` 渲染被停止的帧。`--wait` 等到任务结束，全部完成时退出码为 0。
+`start` 在任务处于 `test_completed` 时渲染全部帧。任务还在 `testing` 时也可以执行，测试帧全部成功后自动开始，效果和 `test --then-start` 相同。`stop` 等正在渲染的那一帧完成后停止，已完成的帧保留；加 `--now` 就立即停止，见[立即停止渲染](#pauseunpause立即停止渲染)。`resume` 渲染被停止的帧。`--wait` 等到任务结束，全部完成时退出码为 0。
 
 NAS 模式下，如果原工程在提交后又保存过，`start` 会给出 `notice` 提示；任务仍渲染提交时的版本。
 
@@ -337,7 +337,7 @@ NAS 模式下，如果原工程在提交后又保存过，`start` 会给出 `not
 .\RenderMesh.exe resume $second --wait | Out-Host
 ```
 
-### pause 和 unpause：立即停止渲染
+### pause、unpause：立即停止渲染
 
 ```text
 pause
