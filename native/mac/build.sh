@@ -31,7 +31,7 @@ if [ "$dist" = 1 ] && { [ "$developer" = 1 ] || [ "$configuration" = Debug ]; };
     exit 2
 fi
 
-version="$(sed -n 's/.*kRenderMeshAppVersion\[\] = "\(.*\)";/\1/p' "$native/src/Core.hpp")"
+version="$(sed -n 's/^#define RM_APP_VERSION "\(.*\)"$/\1/p' "$native/src/Core.hpp")"
 [ -n "$version" ] || { echo "Application version not found in Core.hpp." >&2; exit 1; }
 
 cd "$native"
@@ -82,6 +82,7 @@ if [ "$dist" = 1 ]; then
     mkdir -p "$repository/dist/$version"
     image="$repository/dist/$version/RenderMesh.dmg"
     stage="$(mktemp -d)"
+    chmod 755 "$stage"
     trap 'rm -rf "$stage"' EXIT
     ditto "$application" "$stage/RenderMesh.app"
     ln -s /Applications "$stage/Applications"

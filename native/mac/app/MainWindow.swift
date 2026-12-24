@@ -4,6 +4,7 @@ struct MainWindow: View {
     static let identifier = "main"
     @EnvironmentObject private var model: AppModel
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @State private var dropTargeted = false
 
     var body: some View {
@@ -67,6 +68,7 @@ extension MainWindow {
         case "hosts": model.sheet = JobSheet(kind: .hosts, job: job.identifier)
         case "configure": model.sheet = JobSheet(kind: .configure, job: job.identifier)
         case "installer": model.showsBlenderInstaller = true
+        case "settings": openSettings()
         case "log":
             if let frame = model.selectedJob?.frames.first {
                 openWindow(value: FrameReference(job: job.identifier, frame: frame.identifier))

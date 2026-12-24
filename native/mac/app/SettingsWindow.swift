@@ -1,12 +1,14 @@
 import SwiftUI
 
 struct SettingsWindow: View {
+    @State private var tab = RMNode.developmentView == "settings" ? 3 : 0
+
     var body: some View {
-        TabView {
-            GeneralSettings().tabItem { Label("通用", systemImage: "gearshape") }
-            SharingSettings().tabItem { Label("算力共享", systemImage: "square.grid.3x3") }
-            BlenderSettings().tabItem { Label("Blender", systemImage: "cube.transparent") }
-            StorageSettings().tabItem { Label("存储", systemImage: "internaldrive") }
+        TabView(selection: $tab) {
+            GeneralSettings().tabItem { Label("通用", systemImage: "gearshape") }.tag(0)
+            SharingSettings().tabItem { Label("算力共享", systemImage: "square.grid.3x3") }.tag(1)
+            BlenderSettings().tabItem { Label("Blender", systemImage: "cube.transparent") }.tag(2)
+            StorageSettings().tabItem { Label("存储", systemImage: "internaldrive") }.tag(3)
         }
         .frame(width: 580, height: 520)
     }

@@ -123,7 +123,8 @@ NS_SWIFT_UI_ACTOR
 @property(class, nonatomic, readonly) RMNode *shared;
 @property(class, nonatomic, readonly) NSString *applicationVersion;
 
-// Development builds only: "hosts", "configure", "installer", "log" or empty.
+// Development builds only: "jobs", "hosts", "configure", "installer", "log",
+// "settings", "storage" or empty.
 @property(class, nonatomic, readonly) NSString *developmentView;
 
 // Called on the main thread, at most a few times per second.

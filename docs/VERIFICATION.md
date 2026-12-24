@@ -77,6 +77,30 @@ NAS 的变化、断开和命令行测试使用开发版（同一份源码），�
 
 以下保留各版本的历史验证记录。
 
+## macOS 版 0.4.1 验证（2026-12-24）
+
+环境：Apple M6，macOS 27.0，Command Line Tools，Blender 5.2.6 LTS 官方 arm64 版。NAS 用本机上的临时 SMB 服务器代替，由 macOS 自带的 smbfs 挂载；部分测试用本机文件夹模拟共享。
+
+**实际运行并通过**
+
+- 内置自检，包括公司 NAS 模式（模拟渲染）和 macOS 的服务器地址换算。
+- `test-nas-library.py`，两个节点、真实 Blender：
+  - 在 SMB 共享上：`main`（素材原处使用、只复制本机素材、逐帧核对贴图、输出位置、本机工程、删除）、`changed`、`remount`（渲染中强制断开共享，再挂到另一个文件夹，任务自动继续）。
+  - 在模拟的共享上：`main`、`changed`、`queue`、`retry`、`local`、`stop`、`outage`（3 次）、`foreign`（盘符、`\\服务器\共享`、反斜杠和序列编辑器素材的 Windows 工程，以及由 Windows 写法保存的工程副本）。
+- `test-mac-farm.py render`、`recovery` 和 `test-cli-import.py`：本地模式，Cycles GPU 由 Metal 渲染。
+- 桌面程序：首次选择存储方式、存储设置、NAS 任务和预览、参数窗口、断开时的状态；从命令行执行 `storage nas`、`storage move`、`pause`、`unpause`、`-help`。
+- 正式安装包：打开、签名校验、版本，以及用包里的程序完成一次 SMB 共享上的 `main`。
+
+**只验证了编译**
+
+- Windows 目标：共用源码中的文件操作移到 `SharedFoldersWindows.cpp` 后，用 llvm-mingw 20260616 编译并链接成功，没有在 Windows 上运行。已发布的 `RenderMesh.exe` 0.4.1 由这次改动之前的源码构建。
+
+**尚未验证**
+
+- Mac 与真实 Windows 节点互相发现、派发，以及共同使用一个 NAS 共享库。
+- 真实的 NAS 设备，钥匙串自动重连，NFS、AFP 和 WebDAV 共享。
+- 系统登录项在真实登录时的启动，笔记本的电池与合盖行为，macOS 14–26。
+
 ## macOS 版验证（2026-12-23）
 
 环境：Apple M6，macOS 27.0，Command Line Tools，Blender 5.2.6 LTS 官方 arm64 版。
